@@ -11,7 +11,7 @@ use alloy_rpc_types_eth::TransactionRequest;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_evm::{ConfigureEvm, EvmEnvFor, EvmFactoryFor};
 use reth_rpc_convert::{transaction::TxEnvConverter, EthTxEnvError, TryIntoTxEnv};
-use reth_telos_rpc_engine_api::structs::TelosExecutionMetadataV3;
+use reth_telos_rpc_engine_api::structs::TelosExecutionMetadataV4;
 use revm::{
     context::{BlockEnv, CfgEnv, Context, DBErrorMarker, FrameStack, TxEnv},
     context_interface::{
@@ -254,6 +254,9 @@ pub struct TelosExecutionContext {
     pub fixed_gas_price: u128,
     /// Native EVM revision number.
     pub revision: u64,
+    /// Whether V4 metadata identifies an authenticated native `withdraw` action.
+    /// `None` is reserved for already accepted V3 sidecars and their historical inference rule.
+    pub is_native_withdrawal: Option<bool>,
     /// First previously-empty address observed in legacy revision zero.
     pub first_new_address: Option<Address>,
 }
@@ -267,6 +270,7 @@ pub struct TelosExecutionContext {
 pub struct TelosBlockExecutionSchedule {
     transaction_count: usize,
     starting_context: TelosExecutionContext,
+    native_withdrawals: Option<Vec<usize>>,
     gas_price_changes: Vec<TelosExecutionChange<u128>>,
     revision_changes: Vec<TelosExecutionChange<u64>>,
 }
@@ -281,11 +285,20 @@ impl TelosBlockExecutionSchedule {
     ) -> Result<Self, TelosScheduleError> {
         validate_changes("gas price", transaction_count, &gas_price_changes)?;
         validate_changes("revision", transaction_count, &revision_changes)?;
-        Ok(Self { transaction_count, starting_context, gas_price_changes, revision_changes })
+        Ok(Self {
+            transaction_count,
+            starting_context,
+            native_withdrawals: None,
+            gas_price_changes,
+            revision_changes,
+        })
     }
 
     /// Converts validated wire metadata into the revm execution schedule.
-    pub fn from_metadata(metadata: &TelosExecutionMetadataV3) -> Result<Self, TelosScheduleError> {
+    pub fn from_metadata(metadata: &TelosExecutionMetadataV4) -> Result<Self, TelosScheduleError> {
+        if !matches!((metadata.version, &metadata.native_withdrawals), (3, None) | (4, Some(_))) {
+            return Err(TelosScheduleError::ExecutionMetadataVersion(metadata.version))
+        }
         let transaction_count = usize::try_from(metadata.transaction_count).map_err(|_| {
             TelosScheduleError::TransactionCountOverflow(metadata.transaction_count)
         })?;
@@ -325,16 +338,33 @@ impl TelosBlockExecutionSchedule {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::new(
+        let mut schedule = Self::new(
             transaction_count,
             TelosExecutionContext {
                 fixed_gas_price: starting_gas_price,
                 revision: metadata.starting_revision,
                 first_new_address: None,
+                is_native_withdrawal: None,
             },
             gas_price_changes,
             revision_changes,
-        )
+        )?;
+        if let Some(indexes) = &metadata.native_withdrawals {
+            let mut withdrawals = Vec::new();
+            for &index in indexes {
+                let index = usize::try_from(index)
+                    .map_err(|_| TelosScheduleError::TransactionCountOverflow(index))?;
+                if index >= transaction_count {
+                    return Err(TelosScheduleError::TransactionIndex { index, transaction_count })
+                }
+                if withdrawals.last().is_some_and(|last| index <= *last) {
+                    return Err(TelosScheduleError::ChangeOrder { kind: "native withdrawal" })
+                }
+                withdrawals.push(index);
+            }
+            schedule.native_withdrawals = Some(withdrawals);
+        }
+        Ok(schedule)
     }
 
     /// Returns the context effective for a zero-based transaction index.
@@ -348,7 +378,12 @@ impl TelosBlockExecutionSchedule {
                 transaction_count: self.transaction_count,
             })
         }
-        Ok(self.context_at_boundary(transaction_index))
+        let mut context = self.context_at_boundary(transaction_index);
+        context.is_native_withdrawal = self
+            .native_withdrawals
+            .as_ref()
+            .map(|indexes| indexes.binary_search(&transaction_index).is_ok());
+        Ok(context)
     }
 
     /// Returns the context effective at an inclusive transaction boundary.
@@ -365,7 +400,10 @@ impl TelosBlockExecutionSchedule {
                 transaction_count: self.transaction_count,
             })
         }
-        Ok(self.context_at_boundary(boundary))
+        let mut context = self.context_at_boundary(boundary);
+        // State-bound RPC calls are not native withdrawals, including the terminal boundary.
+        context.is_native_withdrawal = self.native_withdrawals.as_ref().map(|_| false);
+        Ok(context)
     }
 
     /// Returns the post-block context that must be inherited by a child of this exact block.
@@ -376,6 +414,7 @@ impl TelosBlockExecutionSchedule {
     fn context_at_boundary(&self, boundary: usize) -> TelosExecutionContext {
         let mut context = self.starting_context;
         context.first_new_address = None;
+        context.is_native_withdrawal = None;
         for change in self.gas_price_changes.iter().take_while(|change| change.boundary <= boundary)
         {
             context.fixed_gas_price = change.value;
@@ -571,6 +610,9 @@ impl EvmFactory for TelosEvmFactory {
 /// A native execution schedule cannot be applied deterministically.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TelosScheduleError {
+    /// Only persisted V3 without markers and V4 with explicit markers have defined semantics.
+    #[error("execution metadata version {0} has no valid withdrawal marker contract")]
+    ExecutionMetadataVersion(u8),
     /// The declared transaction count cannot be represented by this platform.
     #[error("transaction count {0} cannot be represented by this platform")]
     TransactionCountOverflow(u64),
@@ -643,7 +685,7 @@ fn validate_changes<T>(
 mod tests {
     use super::*;
     use reth_telos_rpc_engine_api::structs::{
-        TelosExecutionChange as WireExecutionChange, TelosExecutionMetadataV3,
+        TelosExecutionChange as WireExecutionChange, TelosExecutionMetadataV4,
         TELOS_EXECUTION_METADATA_VERSION,
     };
 
@@ -655,6 +697,7 @@ mod tests {
             fixed_gas_price: 40,
             revision: 1,
             first_new_address: None,
+            is_native_withdrawal: None,
         });
 
         // Generic RPC affordability checks call `gas_price()` directly. It must observe the same
@@ -706,6 +749,7 @@ mod tests {
                 fixed_gas_price: 10,
                 revision: 0,
                 first_new_address: Some(Address::repeat_byte(0xff)),
+                is_native_withdrawal: None,
             },
             vec![
                 TelosExecutionChange { boundary: 1, value: 20 },
@@ -717,7 +761,12 @@ mod tests {
 
         assert_eq!(
             schedule.context_for_transaction(0).unwrap(),
-            TelosExecutionContext { fixed_gas_price: 10, revision: 0, first_new_address: None }
+            TelosExecutionContext {
+                fixed_gas_price: 10,
+                revision: 0,
+                first_new_address: None,
+                is_native_withdrawal: None
+            }
         );
         assert_eq!(schedule.context_for_transaction(1).unwrap().fixed_gas_price, 20);
         assert_eq!(schedule.context_for_transaction(2).unwrap().revision, 1);
@@ -763,7 +812,8 @@ mod tests {
 
     #[test]
     fn wire_metadata_preserves_boundary_semantics() {
-        let metadata = TelosExecutionMetadataV3 {
+        let metadata = TelosExecutionMetadataV4 {
+            native_withdrawals: Some(Vec::new()),
             version: TELOS_EXECUTION_METADATA_VERSION,
             transaction_count: 2,
             execution_base_fee: U256::from(7),
@@ -779,5 +829,32 @@ mod tests {
         assert_eq!(schedule.context_for_transaction(1).unwrap().fixed_gas_price, 20);
         assert_eq!(schedule.context_for_transaction(1).unwrap().revision, 0);
         assert_eq!(schedule.child_context().revision, 1);
+    }
+
+    #[test]
+    fn withdrawal_marker_is_per_transaction_and_never_inherited_by_child() {
+        let metadata = TelosExecutionMetadataV4 {
+            version: 4,
+            transaction_count: 3,
+            native_withdrawals: Some(vec![0, 2]),
+            ..Default::default()
+        };
+        let schedule = TelosBlockExecutionSchedule::from_metadata(&metadata).unwrap();
+        assert_eq!(schedule.context_for_transaction(0).unwrap().is_native_withdrawal, Some(true));
+        assert_eq!(schedule.context_for_transaction(1).unwrap().is_native_withdrawal, Some(false));
+        assert_eq!(schedule.context_for_transaction(2).unwrap().is_native_withdrawal, Some(true));
+        assert_eq!(schedule.child_context().is_native_withdrawal, None);
+        assert_eq!(schedule.context_for_boundary(2).unwrap().is_native_withdrawal, Some(false));
+    }
+
+    #[test]
+    fn schedule_rejects_missing_v4_markers_and_unknown_protocols() {
+        for version in [0, 4, 5] {
+            let metadata = TelosExecutionMetadataV4 { version, ..Default::default() };
+            assert!(matches!(TelosBlockExecutionSchedule::from_metadata(&metadata),
+                Err(TelosScheduleError::ExecutionMetadataVersion(actual)) if actual == version));
+        }
+        let legacy = TelosExecutionMetadataV4 { version: 3, ..Default::default() };
+        assert!(TelosBlockExecutionSchedule::from_metadata(&legacy).is_ok());
     }
 }

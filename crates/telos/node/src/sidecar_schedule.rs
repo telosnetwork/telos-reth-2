@@ -274,6 +274,7 @@ where
             .map_err(|_| eyre::eyre!("anchor starting gas price exceeds u128"))?,
         revision: anchor.starting_revision,
         first_new_address: None,
+        is_native_withdrawal: None,
     };
     let mut canonical_transcript = Sha256::new();
     canonical_transcript.update(RPC_TRANSCRIPT_DOMAIN);
@@ -715,7 +716,7 @@ fn update_sidecar_transcript(
     gas_used: u64,
     transactions_root: B256,
     sidecar_digest: B256,
-    execution: &reth_telos_rpc_engine_api::structs::TelosExecutionMetadataV3,
+    execution: &reth_telos_rpc_engine_api::structs::TelosExecutionMetadataV4,
 ) -> eyre::Result<()> {
     update_rpc_transcript(
         transcript,

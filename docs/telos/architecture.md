@@ -15,7 +15,7 @@ client submits two positional parameters in one JWT-authenticated request:
 engine_newPayloadV1(executionPayload, telosExtraFields)
 ```
 
-The candidate requires V3 execution metadata in the second parameter. It names the exact block and
+The candidate requires V4 execution metadata in the second parameter. It names the exact block and
 parent hashes, transaction count, payload-only execution base fee, starting gas price and revision,
 and every ordered in-block context change. The complete, chain-bound extension is canonicalized,
 hashed, and persisted before Engine dispatch, so a delayed or replayed object for another payload
@@ -24,17 +24,28 @@ endpoint.
 
 The historically deployed companion used the Telos extra-fields v1 schema; that object does not
 satisfy this candidate's execution contract. The exact companion paired with this client must send
-V3 metadata, and all collection fields required to execute a block must be present, even when empty:
+V4 metadata, and all collection fields required to execute a block must be present, even when empty:
 
 - account changes;
 - storage changes;
 - addresses created by `create` and `openwallet`;
 - one receipt per payload transaction.
 
-The legacy scalar gas-price and revision fields are rejected. V3 carries ordered change lists,
+V4 also requires `native_withdrawals`, an ordered list of zero-based transaction indexes generated
+from native `eosio.evm::withdraw` actions. It is present even when empty. An unsigned native `raw`
+action also receives a synthetic chain-ID-3 signature, so the signature alone cannot identify a
+withdrawal. Only an explicitly marked withdrawal burns a transfer to address zero; a native raw
+payment credits that account. Markers apply to one transaction and are not inherited by children
+or state-bound RPC calls.
+
+New Engine requests require V4. Already accepted V3 sidecars remain readable with their original
+canonical bytes and historical behavior. The persisted-record compatibility path cannot admit a
+new V3 Engine request.
+
+The legacy scalar gas-price and revision fields are rejected. V4 carries ordered change lists,
 which may be empty, and defines a boundary equal to the transaction count as the starting context
 for the child. Future incompatible schemas require explicit version negotiation; they must not be
-silently accepted as V3.
+silently accepted as V4.
 
 ## Validation invariants
 

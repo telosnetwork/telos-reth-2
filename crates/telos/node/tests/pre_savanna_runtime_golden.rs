@@ -17,7 +17,7 @@ use reth_node_telos::{
 use reth_primitives_traits::{Block as _, RecoveredBlock, SignerRecoverable};
 use reth_telos_rpc_engine_api::structs::{
     TelosAccountTableRow, TelosEngineApiExtraFields, TelosExecutionChange,
-    TelosExecutionMetadataV3, TelosExtraFieldReceipt, TelosReceiptType,
+    TelosExecutionMetadataV4, TelosExtraFieldReceipt, TelosReceiptType,
     TELOS_EXECUTION_METADATA_VERSION,
 };
 use revm::{
@@ -138,7 +138,8 @@ fn authenticated_pre_savanna_block_executes_with_exact_receipts_and_post_state()
     let fields = TelosEngineApiExtraFields {
         statediffs_account: Some(post_state.clone()),
         statediffs_accountstate: Some(Vec::new()),
-        execution: Some(TelosExecutionMetadataV3 {
+        execution: Some(TelosExecutionMetadataV4 {
+            native_withdrawals: Some(Vec::new()),
             version: TELOS_EXECUTION_METADATA_VERSION,
             block_hash,
             parent_hash,

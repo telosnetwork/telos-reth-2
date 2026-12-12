@@ -41,6 +41,20 @@ where
     type HaltReason = HaltReason;
 
     fn validate_env(&self, evm: &mut Self::Evm) -> Result<(), Self::Error> {
+        if evm.ctx.tx.context.and_then(|context| context.is_native_withdrawal) == Some(true) &&
+            !(evm.ctx.tx.chain_id() == Some(3) &&
+                evm.ctx.tx.nonce() == 0 &&
+                evm.ctx.tx.inner.gas_price == 0 &&
+                evm.ctx.tx.gas_limit() == 21_000 &&
+                evm.ctx.tx.inner.data.is_empty() &&
+                matches!(evm.ctx.tx.kind(), TxKind::Call(address) if address.is_zero()) &&
+                !evm.ctx.tx.caller().is_zero())
+        {
+            return Err(InvalidTransaction::Str(
+                "invalid authenticated native withdrawal marker".into(),
+            )
+            .into())
+        }
         let authenticated_tx_type = evm.ctx.tx.context.is_some().then(|| evm.ctx.tx.tx_type());
         if let Some(tx_type) = authenticated_tx_type {
             match tx_type {
@@ -172,6 +186,7 @@ fn validate_and_deduct<DB: Database>(
         caller.bump_nonce();
     }
     if matches!(tx.kind(), TxKind::Call(address) if address.is_zero()) &&
+        tx.context.and_then(|context| context.is_native_withdrawal).unwrap_or(true) &&
         tx.chain_id() == Some(3) &&
         tx.nonce() == 0 &&
         caller.nonce() > 1
@@ -267,6 +282,7 @@ mod tests {
                 fixed_gas_price: 1,
                 revision: 1,
                 first_new_address: None,
+                is_native_withdrawal: None,
             })
         } else {
             tx
@@ -490,6 +506,7 @@ mod tests {
             fixed_gas_price: 1,
             revision: 1,
             first_new_address: None,
+            is_native_withdrawal: None,
         });
         let block = BlockEnv { basefee: u64::MAX, ..Default::default() };
         let balance = U256::MAX;
@@ -545,5 +562,88 @@ mod tests {
 
         let output = evm.transact_system_call(caller, target, Bytes::new()).unwrap();
         assert!(!output.state[&target].storage.is_empty());
+    }
+
+    #[test]
+    fn native_raw_payment_to_zero_matches_september_25_authoritative_delta() {
+        use alloy_primitives::{address, uint};
+        let caller = address!("2919a2be181eb70300e4bb6b8a89f67234632b15");
+        let mut evm = evm_with_caller(caller, 68006);
+        evm.cfg.chain_id = 41;
+        evm.components_mut().0.insert_account_info(
+            caller,
+            AccountInfo {
+                balance: uint!(0x58663284550a4cc6da13_U256),
+                nonce: 68006,
+                ..Default::default()
+            },
+        );
+        evm.components_mut().0.insert_account_info(
+            Address::ZERO,
+            AccountInfo { balance: uint!(0x16200b8a22da5c4b780_U256), ..Default::default() },
+        );
+        let mut tx = transaction(caller, 68006, true);
+        tx.inner.kind = TxKind::Call(Address::ZERO);
+        tx.inner.gas_limit = 2_000_000;
+        tx.inner.gas_price = 0x5988725023d;
+        tx.inner.value = U256::from(50_000_000_000_000_000_000u128);
+        tx.context.as_mut().unwrap().fixed_gas_price = 0x5988725023d;
+        tx.context.as_mut().unwrap().is_native_withdrawal = Some(false);
+        let output = evm.transact_raw(tx).unwrap();
+        assert!(output.result.is_success());
+        assert_eq!(output.result.gas().tx_gas_used(), 21_000);
+        assert_eq!(output.state[&caller].info.balance, uint!(0x58637ad59de5875f3e2b_U256));
+        assert_eq!(output.state[&caller].info.nonce, 68007);
+        assert_eq!(output.state[&Address::ZERO].info.balance, uint!(0x164b69c5144574cb780_U256));
+    }
+
+    #[test]
+    fn explicit_native_withdrawal_burns_without_crediting_zero() {
+        let caller = Address::repeat_byte(0x11);
+        let mut evm = evm_with_caller(caller, 12);
+        evm.components_mut().0.insert_account_info(
+            Address::ZERO,
+            AccountInfo { balance: U256::from(7), ..Default::default() },
+        );
+        let mut tx = transaction(caller, 0, true);
+        tx.inner.kind = TxKind::Call(Address::ZERO);
+        tx.inner.gas_limit = 21_000;
+        tx.inner.gas_price = 0;
+        tx.inner.value = U256::from(25);
+        tx.context.as_mut().unwrap().is_native_withdrawal = Some(true);
+        let output = evm.transact_raw(tx).unwrap();
+        assert_eq!(output.state[&caller].info.balance, U256::from(10_000_000 - 25));
+        assert_eq!(output.state[&caller].info.nonce, 12);
+        assert_eq!(output.state[&Address::ZERO].info.balance, U256::from(7));
+    }
+
+    #[test]
+    fn withdrawal_marker_cannot_reclassify_an_ordinary_native_raw_payment() {
+        let caller = Address::repeat_byte(0x11);
+        let mut tx = transaction(caller, 1, true);
+        tx.inner.kind = TxKind::Call(Address::ZERO);
+        tx.context.as_mut().unwrap().is_native_withdrawal = Some(true);
+        let error = evm_with_caller(caller, 1).transact_raw(tx).unwrap_err();
+        assert!(matches!(error, EVMError::Transaction(InvalidTransaction::Str(_))));
+    }
+
+    #[test]
+    fn zero_price_raw_payment_is_not_inferred_to_be_a_withdrawal() {
+        let caller = Address::repeat_byte(0x11);
+        let mut evm = evm_with_caller(caller, 0);
+        evm.components_mut().0.insert_account_info(
+            Address::ZERO,
+            AccountInfo { balance: U256::from(7), ..Default::default() },
+        );
+        let mut tx = transaction(caller, 0, true);
+        tx.inner.kind = TxKind::Call(Address::ZERO);
+        tx.inner.gas_limit = 21_000;
+        tx.inner.gas_price = 0;
+        tx.inner.value = U256::from(25);
+        tx.context.as_mut().unwrap().is_native_withdrawal = Some(false);
+        let output = evm.transact_raw(tx).unwrap();
+        assert_eq!(output.state[&caller].info.balance, U256::from(10_000_000 - 25));
+        assert_eq!(output.state[&caller].info.nonce, 1);
+        assert_eq!(output.state[&Address::ZERO].info.balance, U256::from(32));
     }
 }

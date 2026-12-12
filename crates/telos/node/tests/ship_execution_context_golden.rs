@@ -41,6 +41,7 @@ fn ship_boundary_at_transaction_count_is_child_only() {
             fixed_gas_price: starting_gas_price,
             revision: starting_revision,
             first_new_address: None,
+            is_native_withdrawal: None,
         },
         vec![TelosExecutionChange { boundary, value: changed_gas_price }],
         Vec::new(),

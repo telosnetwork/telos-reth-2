@@ -62,6 +62,36 @@ pub trait ConfigureEngineEvm<ExecutionData>: ConfigureEvm {
         Ok(())
     }
 
+    /// Returns a complete execution result when an authenticated payload does not require an EVM
+    /// executor. The default always uses normal execution.
+    ///
+    /// Implementations must prove that the payload has no transaction or block-level EVM effects.
+    /// Authenticated chain-specific state changes can still be applied by
+    /// [`Self::reconcile_payload_execution`].
+    fn try_execute_payload_without_evm<DB>(
+        &self,
+        _payload: &ExecutionData,
+        _state: &mut State<DB>,
+    ) -> Result<Option<BlockExecutionResult<ReceiptTy<Self::Primitives>>>, BlockExecutionError>
+    where
+        DB: Database,
+    {
+        Ok(None)
+    }
+
+    /// Returns a complete execution result when an authenticated Engine-buffered block does not
+    /// require an EVM executor. The default always uses normal execution.
+    fn try_execute_engine_block_without_evm<DB>(
+        &self,
+        _block: &SealedBlock<BlockTy<Self::Primitives>>,
+        _state: &mut State<DB>,
+    ) -> Result<Option<BlockExecutionResult<ReceiptTy<Self::Primitives>>>, BlockExecutionError>
+    where
+        DB: Database,
+    {
+        Ok(None)
+    }
+
     /// Reconciles local execution with authenticated chain-specific execution data.
     fn reconcile_payload_execution<DB>(
         &self,

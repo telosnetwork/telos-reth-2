@@ -2,7 +2,7 @@ use crate::structs::{TelosAccountTableRow, TelosEngineApiExtraFields};
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use revm::{
-    database::State,
+    database::{states::bundle_state::BundleRetention, AccountRevert, RevertToSlot, State},
     primitives::AddressMap,
     state::{Account, AccountInfo, TransactionId},
     Database, DatabaseCommit,
@@ -72,10 +72,127 @@ pub enum ReconciliationError {
         /// Locally executed final value.
         actual: U256,
     },
+    /// A locally executed storage wipe did not produce the block revert required for archival
+    /// history.
+    #[error("missing storage-wipe revert for account {0}")]
+    MissingStorageWipeRevert(Address),
+    /// A locally executed storage wipe produced a non-wipe revert.
+    #[error("storage-wipe revert for account {0} is not marked as a wipe")]
+    InvalidStorageWipeRevert(Address),
+    /// A locally produced revert disagrees with the authenticated value carried by SHiP.
+    #[error(
+        "storage-wipe revert for slot {key} on account {address} is {actual}, expected {expected}"
+    )]
+    StorageWipeRevertMismatch {
+        /// Account whose storage was wiped.
+        address: Address,
+        /// Plain EVM storage key.
+        key: U256,
+        /// Authenticated pre-wipe value.
+        expected: U256,
+        /// Locally retained pre-wipe value.
+        actual: U256,
+    },
     /// A `create` event without an account row produced state other than the specified empty
     /// account with nonce one.
     #[error("native create event for {0} produced an invalid event-only account")]
     InvalidCreatedAccount(Address),
+}
+
+/// Finalizes an authenticated storage wipe and preserves every SHiP tombstone in the block
+/// revert consumed by Storage V2 history.
+///
+/// Reth's Engine persistence path writes storage changesets from explicit revert entries. revm
+/// marks a self-destruct as a full storage wipe, but slots that the transaction never read are not
+/// present in that revert. Historical SHiP tombstones carry the plain slot key and its value before
+/// deletion, so they can complete the revert without consulting unhashed state. The transition is
+/// merged here only when this repair is required; the caller's normal merge then becomes a no-op.
+pub fn finalize_authenticated_storage_wipe_reverts<DB>(
+    revm_db: &mut State<DB>,
+    fields: &TelosEngineApiExtraFields,
+) -> Result<usize, ReconciliationError>
+where
+    DB: Database,
+    DB::Error: std::fmt::Display,
+{
+    let storage_rows = fields
+        .statediffs_accountstate
+        .as_ref()
+        .ok_or(ReconciliationError::MissingField("statediffs_accountstate"))?;
+    let wiped_accounts: HashSet<Address> = revm_db
+        .transition_state
+        .as_ref()
+        .map(|state| {
+            state
+                .transitions
+                .iter()
+                .filter(|(_, transition)| transition.storage_was_destroyed)
+                .map(|(address, _)| *address)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tombstones = storage_rows
+        .iter()
+        .filter(|row| row.removed && wiped_accounts.contains(&row.address))
+        .collect::<Vec<_>>();
+    if tombstones.is_empty() {
+        return Ok(0)
+    }
+
+    let previous_revert_count = revm_db.bundle_state.reverts.len();
+    revm_db.merge_transitions(BundleRetention::Reverts);
+    let block_reverts = revm_db
+        .bundle_state
+        .reverts
+        .get_mut(previous_revert_count)
+        .ok_or_else(|| ReconciliationError::MissingStorageWipeRevert(tombstones[0].address))?;
+
+    let inserted = inject_authenticated_storage_wipe_reverts(block_reverts, &tombstones)?;
+    revm_db.bundle_state.reverts_size += inserted;
+
+    debug!(
+        target: "telos::state",
+        tombstones = tombstones.len(),
+        inserted,
+        "preserved authenticated storage-wipe reverts"
+    );
+    Ok(tombstones.len())
+}
+
+fn inject_authenticated_storage_wipe_reverts(
+    block_reverts: &mut Vec<(Address, AccountRevert)>,
+    tombstones: &[&crate::structs::TelosAccountStateTableRow],
+) -> Result<usize, ReconciliationError> {
+    let mut inserted = 0;
+    for row in tombstones {
+        let revert = block_reverts
+            .iter_mut()
+            .find_map(|(address, revert)| (*address == row.address).then_some(revert))
+            .ok_or(ReconciliationError::MissingStorageWipeRevert(row.address))?;
+        if !revert.wipe_storage {
+            return Err(ReconciliationError::InvalidStorageWipeRevert(row.address))
+        }
+
+        match revert.storage.get(&row.key).copied() {
+            None => {
+                revert.storage.insert(row.key, RevertToSlot::Some(row.value));
+                inserted += 1;
+            }
+            Some(RevertToSlot::Destroyed) => {
+                revert.storage.insert(row.key, RevertToSlot::Some(row.value));
+            }
+            Some(RevertToSlot::Some(actual)) if actual == row.value => {}
+            Some(RevertToSlot::Some(actual)) => {
+                return Err(ReconciliationError::StorageWipeRevertMismatch {
+                    address: row.address,
+                    key: row.key,
+                    expected: row.value,
+                    actual,
+                })
+            }
+        }
+    }
+    Ok(inserted)
 }
 
 /// Validates local revm state against authoritative Telos contract table deltas.
@@ -119,6 +236,21 @@ where
         storage_rows.iter().map(|row| (row.address, row.key)).collect();
     let removed_accounts: HashSet<Address> =
         account_rows.iter().filter(|row| row.removed).map(|row| row.address).collect();
+    let accounts_with_storage_deltas: HashSet<Address> =
+        storage_rows.iter().map(|row| row.address).collect();
+    let accounts_with_retained_storage: HashSet<Address> =
+        storage_rows.iter().filter(|row| !row.removed).map(|row| row.address).collect();
+    // SELFDESTRUCT is represented by some historical SHiP payloads as an empty account row plus
+    // explicit storage deletion tombstones rather than a removed account row.
+    let empty_account_storage_wipes: HashSet<Address> = account_rows
+        .iter()
+        .filter(|row| !row.removed && is_empty_row(row))
+        .filter(|row| {
+            accounts_with_storage_deltas.contains(&row.address) &&
+                !accounts_with_retained_storage.contains(&row.address)
+        })
+        .map(|row| row.address)
+        .collect();
 
     // Native table deltas are the complete block state transition. Local changes absent from those
     // deltas are execution divergence and must invalidate the block rather than being hidden by an
@@ -148,7 +280,10 @@ where
         .unwrap_or_default();
     let mut validated_event_only_creates = HashSet::new();
     for (address, current, previous, storage_was_destroyed, storage) in &local_changes {
-        if *storage_was_destroyed && !removed_accounts.contains(address) {
+        if *storage_was_destroyed &&
+            !removed_accounts.contains(address) &&
+            !empty_account_storage_wipes.contains(address)
+        {
             return Err(ReconciliationError::UnexpectedStorageWipe(*address))
         }
         if current != previous && !authoritative_accounts.contains(address) {
@@ -474,6 +609,107 @@ mod tests {
             }
         );
         assert_eq!(state.storage(address, key).unwrap(), U256::from(8));
+    }
+
+    fn selfdestructed_state(address: Address, key: U256, value: U256) -> State<CacheDB<EmptyDB>> {
+        let mut db = CacheDB::<EmptyDB>::default();
+        let info = AccountInfo { nonce: 1, ..Default::default() };
+        db.insert_account_info(address, info);
+        db.insert_account_storage(address, key, value).unwrap();
+        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let mut destroyed = Account::from(AccountInfo { nonce: 1, ..Default::default() });
+        destroyed.mark_touch();
+        destroyed.mark_selfdestruct();
+        state.commit(AddressMap::from_iter([(address, destroyed)]));
+        state
+    }
+
+    #[test]
+    fn accepts_storage_wipe_with_empty_account_row_and_only_removed_storage_tombstones() {
+        let address = address!("0x4200000000000000000000000000000000000000");
+        let key = U256::ZERO;
+        let value = U256::from(7);
+        let mut state = selfdestructed_state(address, key, value);
+        let account = TelosAccountTableRow { address, ..Default::default() };
+        let storage = TelosAccountStateTableRow { removed: true, address, key, value };
+
+        let report =
+            reconcile_state_diffs(&mut state, &fields(vec![account], vec![storage])).unwrap();
+
+        assert!(report.is_empty());
+        assert!(state.basic(address).unwrap().is_none());
+        assert_eq!(state.storage(address, key).unwrap(), U256::ZERO);
+    }
+
+    #[test]
+    fn preserves_authenticated_storage_wipe_value_in_block_revert() {
+        let address = address!("0x4210000000000000000000000000000000000000");
+        let key = U256::ZERO;
+        let value = U256::from(7);
+        let mut state = selfdestructed_state(address, key, value);
+        let account = TelosAccountTableRow { address, ..Default::default() };
+        let storage = TelosAccountStateTableRow { removed: true, address, key, value };
+        let fields = fields(vec![account], vec![storage]);
+
+        reconcile_state_diffs(&mut state, &fields).unwrap();
+        let preserved = finalize_authenticated_storage_wipe_reverts(&mut state, &fields).unwrap();
+
+        assert_eq!(preserved, 1);
+        assert!(state.transition_state.as_ref().unwrap().transitions.is_empty());
+        let revert = state.bundle_state.reverts.last().unwrap();
+        let account_revert = revert
+            .iter()
+            .find_map(|(candidate, revert)| (*candidate == address).then_some(revert))
+            .unwrap();
+        assert!(account_revert.wipe_storage);
+        assert_eq!(account_revert.storage.get(&key), Some(&RevertToSlot::Some(value)));
+    }
+
+    #[test]
+    fn rejects_storage_wipe_revert_value_that_disagrees_with_ship() {
+        let address = address!("0x4220000000000000000000000000000000000000");
+        let key = U256::from(3);
+        let expected = U256::from(7);
+        let actual = U256::from(8);
+        let row = TelosAccountStateTableRow { removed: true, address, key, value: expected };
+        let mut account_revert = AccountRevert { wipe_storage: true, ..Default::default() };
+        account_revert.storage.insert(key, RevertToSlot::Some(actual));
+        let mut block_reverts = vec![(address, account_revert)];
+
+        let err =
+            inject_authenticated_storage_wipe_reverts(&mut block_reverts, &[&row]).unwrap_err();
+
+        assert_eq!(
+            err,
+            ReconciliationError::StorageWipeRevertMismatch { address, key, expected, actual }
+        );
+    }
+
+    #[test]
+    fn rejects_storage_wipe_with_empty_account_row_but_no_storage_tombstone() {
+        let address = address!("0x4300000000000000000000000000000000000000");
+        let mut state = selfdestructed_state(address, U256::ZERO, U256::from(7));
+        let account = TelosAccountTableRow { address, ..Default::default() };
+
+        let err =
+            reconcile_state_diffs(&mut state, &fields(vec![account], Vec::new())).unwrap_err();
+
+        assert_eq!(err, ReconciliationError::UnexpectedStorageWipe(address));
+    }
+
+    #[test]
+    fn rejects_storage_wipe_with_empty_account_row_and_retained_storage_delta() {
+        let address = address!("0x4400000000000000000000000000000000000000");
+        let key = U256::ZERO;
+        let value = U256::from(7);
+        let mut state = selfdestructed_state(address, key, value);
+        let account = TelosAccountTableRow { address, ..Default::default() };
+        let storage = TelosAccountStateTableRow { removed: false, address, key, value };
+
+        let err =
+            reconcile_state_diffs(&mut state, &fields(vec![account], vec![storage])).unwrap_err();
+
+        assert_eq!(err, ReconciliationError::UnexpectedStorageWipe(address));
     }
 
     #[test]

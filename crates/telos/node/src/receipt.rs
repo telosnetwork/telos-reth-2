@@ -327,7 +327,7 @@ mod tests {
     use reth_ethereum_primitives::{Receipt, TransactionSigned};
     use reth_primitives_traits::{Recovered, TransactionMeta};
     use reth_telos_rpc_engine_api::structs::{
-        TelosEngineApiExtraFields, TelosExecutionChange, TelosExecutionMetadataV3,
+        TelosEngineApiExtraFields, TelosExecutionChange, TelosExecutionMetadataV4,
         TelosExtraFieldReceipt, TelosReceiptType, TELOS_EXECUTION_METADATA_VERSION,
     };
 
@@ -393,7 +393,8 @@ mod tests {
         let fields = TelosEngineApiExtraFields {
             statediffs_account: Some(Vec::new()),
             statediffs_accountstate: Some(Vec::new()),
-            execution: Some(TelosExecutionMetadataV3 {
+            execution: Some(TelosExecutionMetadataV4 {
+                native_withdrawals: Some(Vec::new()),
                 version: TELOS_EXECUTION_METADATA_VERSION,
                 block_hash,
                 parent_hash: anchor.parent_block_hash,

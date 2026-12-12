@@ -14,7 +14,7 @@ use alloy_primitives::{Address, B256, U256};
 use reth_ethereum_primitives::Receipt;
 use std::collections::HashSet;
 use structs::{
-    TelosEngineApiExtraFields, TelosExecutionChange, TelosExecutionMetadataV3,
+    TelosEngineApiExtraFields, TelosExecutionChange, TelosExecutionMetadataV4,
     TelosExtraFieldReceipt, TelosReceiptType, MAX_EXTRA_FIELDS_BYTES,
     TELOS_EXECUTION_METADATA_VERSION,
 };
@@ -92,7 +92,7 @@ pub enum ExtraFieldsError {
     )]
     NonLegacyReceiptType(String),
     /// An ambiguous legacy scalar was supplied instead of the versioned execution metadata.
-    #[error("legacy Telos execution field `{0}` is unsupported; use payload-bound V3 metadata")]
+    #[error("legacy Telos execution field `{0}` is unsupported; use payload-bound V4 metadata")]
     UnsupportedExecutionField(&'static str),
     /// A versioned execution sidecar used an unknown schema.
     #[error("unsupported Telos execution metadata version {actual}; expected {expected}")]
@@ -248,6 +248,36 @@ pub fn validate_extra_fields_for_payload(
 ) -> Result<(), ExtraFieldsError> {
     validate_extra_fields(fields, transaction_count, gas_used)?;
     let execution = fields.execution.as_ref().ok_or(ExtraFieldsError::MissingField("execution"))?;
+    if execution.version != TELOS_EXECUTION_METADATA_VERSION {
+        return Err(ExtraFieldsError::UnsupportedExecutionVersion {
+            expected: TELOS_EXECUTION_METADATA_VERSION,
+            actual: execution.version,
+        })
+    }
+    validate_execution_payload_binding(execution, execution_base_fee, block_hash, parent_hash)
+}
+
+/// Validates a payload binding when reading an already accepted durable sidecar.
+/// Engine admission must use [`validate_extra_fields_for_payload`] instead.
+pub fn validate_persisted_extra_fields_for_payload(
+    fields: &TelosEngineApiExtraFields,
+    transaction_count: usize,
+    gas_used: u64,
+    execution_base_fee: U256,
+    block_hash: B256,
+    parent_hash: B256,
+) -> Result<(), ExtraFieldsError> {
+    validate_extra_fields(fields, transaction_count, gas_used)?;
+    let execution = fields.execution.as_ref().ok_or(ExtraFieldsError::MissingField("execution"))?;
+    validate_execution_payload_binding(execution, execution_base_fee, block_hash, parent_hash)
+}
+
+fn validate_execution_payload_binding(
+    execution: &TelosExecutionMetadataV4,
+    execution_base_fee: U256,
+    block_hash: B256,
+    parent_hash: B256,
+) -> Result<(), ExtraFieldsError> {
     if execution.block_hash != block_hash {
         return Err(ExtraFieldsError::PayloadBinding {
             kind: "block hash",
@@ -272,10 +302,12 @@ pub fn validate_extra_fields_for_payload(
 }
 
 fn validate_execution_metadata(
-    execution: &TelosExecutionMetadataV3,
+    execution: &TelosExecutionMetadataV4,
     transaction_count: usize,
 ) -> Result<(), ExtraFieldsError> {
-    if execution.version != TELOS_EXECUTION_METADATA_VERSION {
+    if !(execution.version == TELOS_EXECUTION_METADATA_VERSION ||
+        (execution.version == 3 && execution.native_withdrawals.is_none()))
+    {
         return Err(ExtraFieldsError::UnsupportedExecutionVersion {
             expected: TELOS_EXECUTION_METADATA_VERSION,
             actual: execution.version,
@@ -297,6 +329,25 @@ fn validate_execution_metadata(
     if execution.gas_price_changes.iter().any(|change| change.value.bit_len() > u128::BITS as usize)
     {
         return Err(ExtraFieldsError::GasPriceOverflow { kind: "changed" })
+    }
+    if execution.version == TELOS_EXECUTION_METADATA_VERSION &&
+        execution.native_withdrawals.is_none()
+    {
+        return Err(ExtraFieldsError::MissingField("execution.native_withdrawals"))
+    }
+    let mut previous = None;
+    for &index in execution.native_withdrawals.iter().flatten() {
+        if index >= transaction_count as u64 {
+            return Err(ExtraFieldsError::InvalidEventIndex {
+                kind: "native withdrawal",
+                index,
+                transaction_count,
+            })
+        }
+        if previous.is_some_and(|previous| index <= previous) {
+            return Err(ExtraFieldsError::InvalidChangeOrder("native withdrawal"))
+        }
+        previous = Some(index);
     }
     validate_execution_changes("revision", &execution.revision_changes, transaction_count)
 }
@@ -393,7 +444,7 @@ fn legacy_receipt_type(encoded_type: &TelosReceiptType) -> Result<TxType, ExtraF
 mod tests {
     use super::*;
     use structs::{
-        TelosExecutionChange, TelosExecutionMetadataV3, TELOS_EXECUTION_METADATA_VERSION,
+        TelosExecutionChange, TelosExecutionMetadataV4, TELOS_EXECUTION_METADATA_VERSION,
     };
 
     fn fields(receipts: Vec<TelosExtraFieldReceipt>) -> TelosEngineApiExtraFields {
@@ -411,8 +462,9 @@ mod tests {
         block_hash: B256,
         parent_hash: B256,
         transaction_count: u64,
-    ) -> TelosExecutionMetadataV3 {
-        TelosExecutionMetadataV3 {
+    ) -> TelosExecutionMetadataV4 {
+        TelosExecutionMetadataV4 {
+            native_withdrawals: Some(Vec::new()),
             version: TELOS_EXECUTION_METADATA_VERSION,
             block_hash,
             parent_hash,
@@ -607,5 +659,49 @@ mod tests {
             ),
             Err(ExtraFieldsError::InvalidChangeOrder("revision"))
         );
+    }
+
+    #[test]
+    fn new_payload_requires_v4_marker_but_accepted_v3_sidecars_remain_readable() {
+        let mut value = fields(Vec::new());
+        let mut metadata = execution(B256::ZERO, B256::ZERO, 0);
+        metadata.version = 3;
+        metadata.native_withdrawals = None;
+        value.execution = Some(metadata);
+        assert!(validate_extra_fields(&value, 0, 0).is_ok());
+        assert!(matches!(
+            validate_extra_fields_for_payload(&value, 0, 0, U256::from(7), B256::ZERO, B256::ZERO),
+            Err(ExtraFieldsError::UnsupportedExecutionVersion { actual: 3, .. })
+        ));
+        value.execution.as_mut().unwrap().version = 4;
+        assert!(matches!(
+            validate_extra_fields(&value, 0, 0),
+            Err(ExtraFieldsError::MissingField("execution.native_withdrawals"))
+        ));
+    }
+
+    #[test]
+    fn withdrawal_indexes_are_exact_ordered_transaction_indexes() {
+        let mut value = fields(vec![TelosExtraFieldReceipt::default(); 2]);
+        value.execution = Some(execution(B256::ZERO, B256::ZERO, 2));
+        for indexes in [vec![2], vec![0, 0], vec![1, 0]] {
+            value.execution.as_mut().unwrap().native_withdrawals = Some(indexes);
+            assert!(validate_extra_fields(&value, 2, 0).is_err());
+        }
+        value.execution.as_mut().unwrap().native_withdrawals = Some(vec![0, 1]);
+        assert!(validate_extra_fields_for_payload(
+            &value,
+            2,
+            0,
+            U256::from(7),
+            B256::ZERO,
+            B256::ZERO
+        )
+        .is_ok());
+        value.execution.as_mut().unwrap().block_hash = B256::repeat_byte(1);
+        assert!(matches!(
+            validate_extra_fields_for_payload(&value, 2, 0, U256::from(7), B256::ZERO, B256::ZERO),
+            Err(ExtraFieldsError::PayloadBinding { .. })
+        ));
     }
 }

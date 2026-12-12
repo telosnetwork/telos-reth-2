@@ -21,9 +21,21 @@ pub struct Command {
     /// Throttle to avoid MVCC pressure on writers.
     #[arg(short = 'p', long)]
     throttle_mvcc: bool,
+
+    /// Skip the static-file consistency check before copying the MDBX database.
+    ///
+    /// This does not weaken MDBX's transactional copy guarantees. It is intended for creating a
+    /// recovery copy when a separately managed static-file tail needs to be healed in the copy.
+    #[arg(long)]
+    skip_consistency_checks: bool,
 }
 
 impl Command {
+    /// Returns whether cross-store consistency checks should be skipped before copying MDBX.
+    pub const fn skip_consistency_checks(&self) -> bool {
+        self.skip_consistency_checks
+    }
+
     /// Execute `db copy` command
     pub fn execute(self, db: &mdbx::DatabaseEnv) -> eyre::Result<()> {
         let mut flags: ffi::MDBX_copy_flags_t = ffi::MDBX_CP_DEFAULTS;
@@ -57,5 +69,24 @@ impl Command {
 
         println!("Done.");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_explicit_consistency_skip() {
+        let command = Command::try_parse_from([
+            "copy",
+            "--compact",
+            "--skip-consistency-checks",
+            "/tmp/reth-copy",
+        ])
+        .unwrap();
+
+        assert!(command.compact);
+        assert!(command.skip_consistency_checks());
     }
 }

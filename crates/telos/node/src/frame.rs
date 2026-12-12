@@ -294,11 +294,17 @@ fn apply_call_value<DB: Database>(
     let authenticated_context = has_authenticated_context(context);
     let revision = context.tx.revision();
     let chain_id = context.tx.chain_id();
+    let native_withdrawal = context
+        .tx
+        .context
+        .and_then(|value| value.is_native_withdrawal)
+        .unwrap_or(chain_id == Some(3));
     let journal = context.journal_mut();
 
     match inputs.value {
         CallValue::Transfer(value)
             if authenticated_context &&
+                native_withdrawal &&
                 chain_id == Some(3) &&
                 inputs.target_address.is_zero() &&
                 !inputs.caller.is_zero() =>
@@ -550,6 +556,7 @@ mod tests {
                 fixed_gas_price: 1,
                 revision,
                 first_new_address: None,
+                is_native_withdrawal: None,
             })
     }
 

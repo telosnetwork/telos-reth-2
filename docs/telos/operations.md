@@ -8,7 +8,7 @@ same host is not a backup.
 
 Telos block production remains authoritative in nodeos. The pinned `telos-consensus-client`
 companion translates the native result and submits the block, receipts, and typed reconciliation
-data in one JWT-authenticated Engine API request. The V3 reconciliation envelope commits to the
+data in one JWT-authenticated Engine API request. The V4 reconciliation envelope commits to the
 exact payload, transaction senders, receipts, gas price, revision, and parent execution context.
 Pending reconciliation is not accepted history: only an Engine `VALID` result can promote the
 matching digest, while `INVALID` removes it and conflicting accepted metadata is immutable. The

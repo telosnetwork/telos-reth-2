@@ -90,7 +90,11 @@ pub enum MerkleStage {
         incremental_threshold: u64,
     },
     /// The unwind portion of the merkle stage.
-    Unwind,
+    Unwind {
+        /// Exact expected trie root for maintenance on chains whose canonical header stores a
+        /// placeholder root. `None` preserves normal header-root validation.
+        expected_state_root: Option<B256>,
+    },
     /// Able to execute and unwind. Used for tests
     #[cfg(any(test, feature = "test-utils"))]
     Both {
@@ -115,7 +119,12 @@ impl MerkleStage {
 
     /// Stage default for the [`MerkleStage::Unwind`].
     pub const fn default_unwind() -> Self {
-        Self::Unwind
+        Self::Unwind { expected_state_root: None }
+    }
+
+    /// Create an unwind stage that requires an exact computed trie root.
+    pub const fn unwind_with_expected_state_root(expected_state_root: B256) -> Self {
+        Self::Unwind { expected_state_root: Some(expected_state_root) }
     }
 
     /// Create new instance of [`MerkleStage::Execution`].
@@ -132,7 +141,7 @@ impl MerkleStage {
             provider.get_stage_checkpoint_progress(StageId::MerkleExecute)?.unwrap_or_default();
 
         if buf.is_empty() {
-            return Ok(None)
+            return Ok(None);
         }
 
         let (checkpoint, _) = MerkleCheckpoint::from_compact(&buf, buf.len());
@@ -174,7 +183,7 @@ where
     fn id(&self) -> StageId {
         match self {
             Self::Execution { .. } => StageId::MerkleExecute,
-            Self::Unwind => StageId::MerkleUnwind,
+            Self::Unwind { .. } => StageId::MerkleUnwind,
             #[cfg(any(test, feature = "test-utils"))]
             Self::Both { .. } => StageId::Other("MerkleBoth"),
         }
@@ -183,9 +192,9 @@ where
     /// Execute the stage.
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         let (threshold, incremental_threshold) = match self {
-            Self::Unwind => {
+            Self::Unwind { .. } => {
                 info!(target: "sync::stages::merkle::unwind", "Stage is always skipped");
-                return Ok(ExecOutput::done(StageCheckpoint::new(input.target())))
+                return Ok(ExecOutput::done(StageCheckpoint::new(input.target())));
             }
             Self::Execution { rebuild_threshold, incremental_threshold } => {
                 (*rebuild_threshold, *incremental_threshold)
@@ -298,7 +307,7 @@ where
                             .checkpoint()
                             .with_entities_stage_checkpoint(entities_checkpoint),
                         done: false,
-                    })
+                    });
                 }
                 StateRootProgress::Complete(root, hashed_entries_walked, updates) => {
                     provider.write_trie_updates(updates)?;
@@ -356,7 +365,8 @@ where
         // Reset the checkpoint
         self.save_execution_checkpoint(provider, None)?;
 
-        validate_state_root(trie_root, SealedHeader::seal_slow(target_block), to_block)?;
+        let target_block = SealedHeader::seal_slow(target_block);
+        validate_state_root(trie_root, target_block.state_root(), target_block, to_block)?;
 
         Ok(ExecOutput {
             checkpoint: StageCheckpoint::new(to_block)
@@ -375,7 +385,7 @@ where
         let range = input.unwind_block_range();
         if matches!(self, Self::Execution { .. }) {
             info!(target: "sync::stages::merkle::unwind", "Stage is always skipped");
-            return Ok(UnwindOutput { checkpoint: StageCheckpoint::new(input.unwind_to) })
+            return Ok(UnwindOutput { checkpoint: StageCheckpoint::new(input.unwind_to) });
         }
 
         let mut entities_checkpoint =
@@ -394,7 +404,7 @@ where
             return Ok(UnwindOutput {
                 checkpoint: StageCheckpoint::new(input.unwind_to)
                     .with_entities_stage_checkpoint(entities_checkpoint),
-            })
+            });
         }
 
         // Unwind trie only if there are transitions
@@ -411,7 +421,25 @@ where
                 .header_by_number(input.unwind_to)?
                 .ok_or_else(|| ProviderError::HeaderNotFound(input.unwind_to.into()))?;
 
-            validate_state_root(block_root, SealedHeader::seal_slow(target), input.unwind_to)?;
+            let expected_state_root = match self {
+                Self::Unwind { expected_state_root } => *expected_state_root,
+                _ => None,
+            };
+            let target = SealedHeader::seal_slow(target);
+            if let Some(expected_state_root) = expected_state_root {
+                warn!(
+                    target: "sync::stages::merkle::unwind",
+                    ?expected_state_root,
+                    header_state_root = ?target.state_root(),
+                    "using an explicit expected trie root for unwind validation"
+                );
+            }
+            validate_state_root(
+                block_root,
+                expected_state_root.unwrap_or_else(|| target.state_root()),
+                target,
+                input.unwind_to,
+            )?;
 
             // Validation passed, apply unwind changes to the database.
             provider.write_trie_updates(updates)?;
@@ -436,16 +464,17 @@ where
 #[inline]
 fn validate_state_root<H: BlockHeader + Sealable + Debug>(
     got: B256,
+    expected_root: B256,
     expected: SealedHeader<H>,
     target_block: BlockNumber,
 ) -> Result<(), StageError> {
-    if got == expected.state_root() {
+    if got == expected_root {
         Ok(())
     } else {
         error!(target: "sync::stages::merkle", ?target_block, ?got, ?expected, "Failed to verify block state root! {INVALID_STATE_ROOT_ERROR_MESSAGE}");
         Err(StageError::Block {
             error: BlockErrorKind::Validation(ConsensusError::BodyStateRootDiff(
-                GotExpected { got, expected: expected.state_root() }.into(),
+                GotExpected { got, expected: expected_root }.into(),
             )),
             block: Box::new(expected.block_with_parent()),
         })
@@ -459,6 +488,7 @@ mod tests {
         stage_test_suite_ext, ExecuteStageTestRunner, StageTestRunner, StorageKind,
         TestRunnerError, TestStageDB, UnwindStageTestRunner,
     };
+    use alloy_consensus::Header;
     use alloy_primitives::{keccak256, U256};
     use assert_matches::assert_matches;
     use reth_db_api::cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO};
@@ -474,6 +504,28 @@ mod tests {
     use std::collections::BTreeMap;
 
     stage_test_suite_ext!(MerkleTestRunner, merkle);
+
+    #[test]
+    fn explicit_unwind_root_is_validated_instead_of_placeholder_header_root() {
+        let header_root = B256::repeat_byte(0x11);
+        let computed_root = B256::repeat_byte(0x22);
+        let header = Header { state_root: header_root, ..Default::default() };
+
+        validate_state_root(
+            computed_root,
+            computed_root,
+            SealedHeader::seal_slow(header.clone()),
+            1,
+        )
+        .unwrap();
+        assert!(validate_state_root(
+            computed_root,
+            header_root,
+            SealedHeader::seal_slow(header),
+            1
+        )
+        .is_err());
+    }
 
     /// Execute from genesis so as to merkelize whole state
     #[tokio::test]
@@ -794,7 +846,7 @@ mod tests {
                         rev_changeset_walker.next().transpose().unwrap()
                     {
                         if bn_address.block_number() < target_block {
-                            break
+                            break;
                         }
 
                         tree.entry(keccak256(bn_address.address()))
@@ -825,7 +877,7 @@ mod tests {
                         rev_changeset_walker.next().transpose().unwrap()
                     {
                         if block_number < target_block {
-                            break
+                            break;
                         }
 
                         if let Some(acc) = account_before_tx.info {

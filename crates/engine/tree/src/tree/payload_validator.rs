@@ -1015,6 +1015,55 @@ where
                 .build()
         });
 
+        // A chain-specific fast path may prove that an authenticated empty block has no EVM-level
+        // work. State hooks and block access lists retain the normal path because they observe
+        // execution boundaries directly.
+        if state_hook.is_none() && !has_bal {
+            let fast_execution_start = Instant::now();
+            let fast_result = match input {
+                BlockOrPayload::Payload(payload) => {
+                    self.evm_config.try_execute_payload_without_evm(payload, &mut db)?
+                }
+                BlockOrPayload::Block(block) => {
+                    self.evm_config.try_execute_engine_block_without_evm(block, &mut db)?
+                }
+            };
+
+            if let Some(mut result) = fast_result {
+                let post_exec_start = Instant::now();
+                let reconciliation = match input {
+                    BlockOrPayload::Payload(payload) => self
+                        .evm_config
+                        .reconcile_payload_execution(payload, &mut db, &mut result)?,
+                    BlockOrPayload::Block(block) => self
+                        .evm_config
+                        .reconcile_engine_block_execution(block, &mut db, &mut result)?,
+                };
+                self.metrics.record_post_execution(post_exec_start.elapsed());
+
+                let (receipt_tx, result_rx) = self.spawn_receipt_root_task(result.receipts.len());
+                for (index, receipt) in result.receipts.iter().cloned().enumerate() {
+                    let _ = receipt_tx.send(IndexedReceipt::new(index, receipt));
+                }
+                drop(receipt_tx);
+
+                debug_span!(target: "engine::tree", "merge_transitions")
+                    .in_scope(|| db.merge_transitions(BundleRetention::Reverts));
+                let output = BlockExecutionOutput { result, state: db.take_bundle() };
+                let execution_duration = fast_execution_start.elapsed();
+                self.metrics.record_block_execution(&output, execution_duration);
+                self.metrics
+                    .record_block_execution_gas_bucket(output.result.gas_used, execution_duration);
+                debug!(
+                    target: "engine::tree::payload_validator",
+                    ?reconciliation,
+                    elapsed = ?execution_duration,
+                    "Executed block without EVM fast path"
+                );
+                return Ok((output, Vec::new(), result_rx, None));
+            }
+        }
+
         let (spec_id, mut executor) = {
             let _span = debug_span!(target: "engine::tree", "create_evm").entered();
             let spec_id = *env.evm_env.spec_id();

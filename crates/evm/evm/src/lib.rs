@@ -273,6 +273,27 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
             .map_err(BlockExecutionError::other)
     }
 
+    /// Returns a complete execution result when a chain can prove that this stored block does not
+    /// require constructing an EVM executor.
+    ///
+    /// The default keeps the standard execution path. Chain implementations must fail closed: a
+    /// returned result must account for every block-level system transition that
+    /// [`BlockExecutorFactory`] would otherwise apply. Chain-specific authenticated state changes
+    /// can still be applied by [`Self::reconcile_block_execution`] before the transition is merged.
+    fn try_execute_block_without_evm<DB>(
+        &self,
+        _block: &SealedBlock<BlockTy<Self::Primitives>>,
+        _state: &mut State<DB>,
+    ) -> Result<
+        Option<reth_execution_types::BlockExecutionResult<ReceiptTy<Self::Primitives>>>,
+        BlockExecutionError,
+    >
+    where
+        DB: revm::Database,
+    {
+        Ok(None)
+    }
+
     /// Reconciles a stored block's locally executed state and result before transitions are merged.
     ///
     /// Most chains use the EVM output directly. Chains with authenticated execution sidecars can

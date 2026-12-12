@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_EXTRA_FIELDS_BYTES: usize = 16 * 1024 * 1024;
 
 /// Current block-bound execution metadata protocol.
-pub const TELOS_EXECUTION_METADATA_VERSION: u8 = 3;
+pub const TELOS_EXECUTION_METADATA_VERSION: u8 = 4;
 
 /// One native execution value change at a zero-based transaction boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +24,9 @@ pub struct TelosExecutionChange<T> {
 /// context. The payload hashes prevent a valid sidecar for one fork from being replayed on another.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TelosExecutionMetadataV3 {
-    /// Schema version. Must equal [`TELOS_EXECUTION_METADATA_VERSION`].
+pub struct TelosExecutionMetadataV4 {
+    /// New Engine requests require [`TELOS_EXECUTION_METADATA_VERSION`].
+    /// Already accepted durable V3 sidecars remain readable without withdrawal markers.
     pub version: u8,
     /// Exact execution payload hash this metadata describes.
     pub block_hash: B256,
@@ -39,6 +40,10 @@ pub struct TelosExecutionMetadataV3 {
     pub starting_gas_price: U256,
     /// Native EVM revision effective at boundary zero.
     pub starting_revision: u64,
+    /// Zero-based indexes of transactions generated from native `eosio.evm::withdraw` actions.
+    /// Required even when empty; synthetic signatures alone do not distinguish raw native calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_withdrawals: Option<Vec<u64>>,
     /// Ordered gas-price changes after the starting value.
     pub gas_price_changes: Vec<TelosExecutionChange<U256>>,
     /// Ordered revision changes after the starting value.
@@ -127,7 +132,7 @@ pub struct TelosEngineApiExtraFields {
     pub gasprice_changes: Option<(u64, U256)>,
     /// Versioned, payload-bound execution context used by the production protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<TelosExecutionMetadataV3>,
+    pub execution: Option<TelosExecutionMetadataV4>,
     /// Addresses allocated by `create`, keyed by an inclusive native event boundary.
     ///
     /// Boundary `transaction_count` records a terminal event after the last EVM transaction and

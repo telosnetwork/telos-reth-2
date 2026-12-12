@@ -31,10 +31,18 @@ use std::sync::Arc;
 /// Telos block production happens in nodeos, so this execution client neither builds payloads nor
 /// accepts the Ethereum hardfork-specific payload variants. Keep this list exact: the companion
 /// verifies it during its startup handshake.
-const TELOS_ENGINE_CAPABILITIES: [&str; 2] = ["engine_forkchoiceUpdatedV1", "engine_newPayloadV1"];
+const TELOS_ENGINE_CAPABILITIES: [&str; 3] =
+    ["engine_forkchoiceUpdatedV1", "engine_newPayloadV1", "engine_telosNewPayloadsV1"];
 
-const TELOS_ENGINE_MODULE_METHODS: [&str; 3] =
-    ["engine_exchangeCapabilities", "engine_forkchoiceUpdatedV1", "engine_newPayloadV1"];
+const TELOS_ENGINE_MODULE_METHODS: [&str; 4] = [
+    "engine_exchangeCapabilities",
+    "engine_forkchoiceUpdatedV1",
+    "engine_newPayloadV1",
+    "engine_telosNewPayloadsV1",
+];
+
+/// Maximum number of directly chained payloads accepted by one authenticated segment request.
+const TELOS_ENGINE_MAX_PAYLOAD_BATCH: usize = 1_000;
 
 /// Stock Engine methods that must not remain callable on the authenticated Telos endpoint.
 const UNSUPPORTED_TELOS_ENGINE_METHODS: [&str; 23] = [
@@ -132,11 +140,15 @@ where
         let sidecar_store: Arc<dyn TelosSidecarStore> =
             Arc::new(ProviderTelosSidecarStore::new(ctx.node.provider().clone(), chain));
         let new_payload_handler = engine.clone();
+        let batch_payload_handler = engine.clone();
         let forkchoice_handler = engine.clone();
         let new_payload_store = sidecar_store.clone();
+        let batch_payload_store = sidecar_store.clone();
         let forkchoice_store = sidecar_store;
         let new_payload_executor = ctx.node.task_executor().clone();
+        let batch_payload_executor = ctx.node.task_executor().clone();
         let forkchoice_executor = ctx.node.task_executor().clone();
+        let payload_serialization = Arc::new(tokio::sync::Mutex::new(()));
         let forkchoice_serialization = Arc::new(tokio::sync::Mutex::new(()));
         let mut module = engine.into_rpc_module();
         if module.remove_method("engine_newPayloadV1").is_none() {
@@ -150,12 +162,15 @@ where
                 eyre::bail!("stock {method} handler was not registered");
             }
         }
+        let single_payload_serialization = payload_serialization.clone();
         module.register_async_method("engine_newPayloadV1", move |params, _ctx, _ext| {
             let engine = new_payload_handler.clone();
             let sidecar_store = new_payload_store.clone();
             let task_executor = new_payload_executor.clone();
+            let payload_serialization = single_payload_serialization.clone();
             let execution_anchor = execution_anchor;
             async move {
+                let _payload_guard = payload_serialization.lock_owned().await;
                 let (payload, extra_fields): (ExecutionPayloadV1, TelosEngineApiExtraFields) =
                     params.parse().map_err(invalid_params)?;
                 validate_extra_fields_for_payload(
@@ -231,6 +246,110 @@ where
             }
         })?;
 
+        let batch_payload_serialization = payload_serialization;
+        module.register_async_method("engine_telosNewPayloadsV1", move |params, _ctx, _ext| {
+            let engine = batch_payload_handler.clone();
+            let sidecar_store = batch_payload_store.clone();
+            let task_executor = batch_payload_executor.clone();
+            let payload_serialization = batch_payload_serialization.clone();
+            let execution_anchor = execution_anchor;
+            async move {
+                let _payload_guard = payload_serialization.lock_owned().await;
+                let (batch,): (Vec<(ExecutionPayloadV1, TelosEngineApiExtraFields)>,) =
+                    params.parse().map_err(invalid_params)?;
+                validate_payload_batch_size(batch.len()).map_err(invalid_params)?;
+
+                let mut payloads = Vec::with_capacity(batch.len());
+                let mut sidecars = Vec::with_capacity(batch.len());
+                for (payload, extra_fields) in batch {
+                    validate_extra_fields_for_payload(
+                        &extra_fields,
+                        payload.transactions.len(),
+                        payload.gas_used,
+                        payload.base_fee_per_gas,
+                        payload.block_hash,
+                        payload.parent_hash,
+                    )
+                    .map_err(invalid_params)?;
+                    let transaction_count = u64::try_from(payload.transactions.len())
+                        .map_err(|_| invalid_params("payload transaction count exceeds u64"))?;
+                    let sidecar = TelosExecutionSidecar::new(
+                        sidecar_store.chain_identity(),
+                        payload.block_number,
+                        payload.block_hash,
+                        payload.parent_hash,
+                        transaction_count,
+                        payload.gas_used,
+                        extra_fields.clone(),
+                    )
+                    .map_err(invalid_params)?;
+                    sidecars.push(sidecar);
+                    payloads.push(TelosExecutionData::new(
+                        ExecutionData {
+                            payload: payload.into(),
+                            sidecar: ExecutionPayloadSidecar::none(),
+                        },
+                        extra_fields,
+                    ));
+                }
+
+                let dispatch_store = sidecar_store.clone();
+                let dispatch_sidecars = sidecars.clone();
+                task_executor
+                    .spawn_blocking(move || {
+                        dispatch_store.validate_and_mark_dispatched_batch(
+                            &execution_anchor,
+                            &dispatch_sidecars,
+                        )
+                    })
+                    .await
+                    .map_err(internal_error)?
+                    .map_err(internal_error)?;
+
+                let mut statuses = Vec::with_capacity(payloads.len());
+                let mut accepted = Vec::with_capacity(payloads.len());
+                let mut invalid = None;
+                for (payload, sidecar) in payloads.into_iter().zip(&sidecars) {
+                    let status = engine
+                        .new_payload_v1_metered(payload)
+                        .await
+                        .map_err(ErrorObjectOwned::from)?;
+                    let valid = status.is_valid();
+                    let rejected = status.is_invalid();
+                    statuses.push(status);
+                    if valid {
+                        accepted.push(sidecar.clone());
+                        continue
+                    }
+                    if rejected {
+                        invalid = Some((sidecar.envelope().block_hash, sidecar.digest()));
+                    }
+                    break
+                }
+
+                if !accepted.is_empty() {
+                    let acceptance_store = sidecar_store.clone();
+                    task_executor
+                        .spawn_blocking(move || {
+                            acceptance_store
+                                .validate_and_mark_accepted_batch(&execution_anchor, &accepted)
+                        })
+                        .await
+                        .map_err(internal_error)?
+                        .map_err(internal_error)?;
+                }
+                if let Some((block_hash, digest)) = invalid {
+                    task_executor
+                        .spawn_blocking(move || sidecar_store.remove_pending(block_hash, digest))
+                        .await
+                        .map_err(internal_error)?
+                        .map_err(internal_error)?;
+                }
+
+                Ok::<_, ErrorObjectOwned>(statuses)
+            }
+        })?;
+
         module.register_async_method("engine_forkchoiceUpdatedV1", move |params, _ctx, _ext| {
             let engine = forkchoice_handler.clone();
             let sidecar_store = forkchoice_store.clone();
@@ -297,6 +416,16 @@ const fn validate_forkchoice_payload_attributes<T>(
 ) -> Result<(), &'static str> {
     if attributes.is_some() {
         return Err("Telos forkchoiceUpdatedV1 requires null payloadAttributes")
+    }
+    Ok(())
+}
+
+const fn validate_payload_batch_size(size: usize) -> Result<(), &'static str> {
+    if size == 0 {
+        return Err("Telos payload batch cannot be empty")
+    }
+    if size > TELOS_ENGINE_MAX_PAYLOAD_BATCH {
+        return Err("Telos payload batch exceeds the 1000-payload limit")
     }
     Ok(())
 }
@@ -387,7 +516,26 @@ mod tests {
     fn custom_engine_module_surface_is_exact() {
         assert_eq!(
             TELOS_ENGINE_MODULE_METHODS,
-            ["engine_exchangeCapabilities", "engine_forkchoiceUpdatedV1", "engine_newPayloadV1",]
+            [
+                "engine_exchangeCapabilities",
+                "engine_forkchoiceUpdatedV1",
+                "engine_newPayloadV1",
+                "engine_telosNewPayloadsV1",
+            ]
+        );
+    }
+
+    #[test]
+    fn payload_batch_size_is_strictly_bounded() {
+        assert_eq!(
+            validate_payload_batch_size(0).unwrap_err(),
+            "Telos payload batch cannot be empty"
+        );
+        assert!(validate_payload_batch_size(1).is_ok());
+        assert!(validate_payload_batch_size(TELOS_ENGINE_MAX_PAYLOAD_BATCH).is_ok());
+        assert_eq!(
+            validate_payload_batch_size(TELOS_ENGINE_MAX_PAYLOAD_BATCH + 1).unwrap_err(),
+            "Telos payload batch exceeds the 1000-payload limit"
         );
     }
 }

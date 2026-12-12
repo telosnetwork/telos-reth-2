@@ -15,11 +15,8 @@ use reth_db_api::{
 use reth_provider::{DBProvider, DatabaseProviderFactory};
 use reth_stages_types::StageId;
 use reth_telos_rpc_engine_api::{
-    structs::{
-        TelosEngineApiExtraFields, TelosReceiptType, MAX_EXTRA_FIELDS_BYTES,
-        TELOS_EXECUTION_METADATA_VERSION,
-    },
-    validate_extra_fields_for_payload,
+    structs::{TelosEngineApiExtraFields, TelosReceiptType, MAX_EXTRA_FIELDS_BYTES},
+    validate_persisted_extra_fields_for_payload,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -97,7 +94,7 @@ impl TelosExecutionSidecar {
             .map_err(|error| TelosSidecarError::Decoding(error.to_string()))?;
         let sidecar = Self::from_envelope(envelope)?;
         if sidecar.canonical_bytes.as_ref() != bytes {
-            return Err(TelosSidecarError::NonCanonical)
+            return Err(TelosSidecarError::NonCanonical);
         }
         Ok(sidecar)
     }
@@ -186,10 +183,10 @@ impl TelosStoredSidecar {
         expected_chain: TelosChainIdentity,
     ) -> Result<Self, TelosSidecarError> {
         if record.len() < RECORD_HEADER_LEN {
-            return Err(TelosSidecarError::CorruptRecord("record header is truncated"))
+            return Err(TelosSidecarError::CorruptRecord("record header is truncated"));
         }
         if record[..RECORD_MAGIC.len()] != RECORD_MAGIC {
-            return Err(TelosSidecarError::CorruptRecord("record magic is invalid"))
+            return Err(TelosSidecarError::CorruptRecord("record magic is invalid"));
         }
 
         let version = record[RECORD_MAGIC.len()];
@@ -197,7 +194,7 @@ impl TelosStoredSidecar {
             return Err(TelosSidecarError::UnsupportedRecordVersion {
                 expected: TELOS_EXECUTION_SIDECAR_RECORD_VERSION,
                 actual: version,
-            })
+            });
         }
         let state = TelosSidecarState::try_from(record[RECORD_MAGIC.len() + 1])?;
 
@@ -214,13 +211,13 @@ impl TelosStoredSidecar {
         if record.len() != RECORD_HEADER_LEN + declared_length {
             return Err(TelosSidecarError::CorruptRecord(
                 "record length does not match its canonical payload",
-            ))
+            ));
         }
 
         let canonical_bytes = &record[RECORD_HEADER_LEN..];
         let actual_digest = keccak256(canonical_bytes);
         if stored_digest != actual_digest {
-            return Err(TelosSidecarError::DigestMismatch { stored_digest, actual_digest })
+            return Err(TelosSidecarError::DigestMismatch { stored_digest, actual_digest });
         }
 
         let sidecar = TelosExecutionSidecar::from_canonical_bytes(canonical_bytes)?;
@@ -228,11 +225,19 @@ impl TelosStoredSidecar {
             return Err(TelosSidecarError::DigestMismatch {
                 stored_digest,
                 actual_digest: sidecar.digest,
-            })
+            });
         }
         ensure_chain(expected_chain, sidecar.envelope.chain)?;
         Ok(Self { sidecar, state })
     }
+}
+
+/// Decodes one integrity-framed sidecar table value for offline database maintenance.
+pub fn decode_stored_sidecar_record(
+    record: &[u8],
+    expected_chain: TelosChainIdentity,
+) -> Result<TelosStoredSidecar, TelosSidecarError> {
+    TelosStoredSidecar::decode_record(record, expected_chain)
 }
 
 /// Identity that prevents a valid sidecar from being replayed into a different chain database.
@@ -277,7 +282,7 @@ impl TelosExecutionAnchor {
             return Err(TelosSidecarError::UnsupportedAnchorVersion {
                 expected: TELOS_EXECUTION_ANCHOR_VERSION,
                 actual: self.version,
-            })
+            });
         }
         ensure_chain(expected_chain, self.chain)?;
         self.parent_block_number
@@ -410,6 +415,16 @@ pub trait TelosSidecarStore: Send + Sync {
         sidecar: &TelosExecutionSidecar,
     ) -> Result<TelosSidecarDispatchOutcome, TelosSidecarError>;
 
+    /// Atomically validates and freezes one directly chained segment for Engine dispatch.
+    ///
+    /// Later entries can extend earlier entries from the same segment because all writes share one
+    /// transaction. A failure at any position exposes none of the segment's lifecycle changes.
+    fn validate_and_mark_dispatched_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarDispatchOutcome>, TelosSidecarError>;
+
     /// Atomically writes a pending candidate and its number/hash index.
     ///
     /// A conflicting candidate may replace only a pending record. Accepted records are immutable.
@@ -431,6 +446,15 @@ pub trait TelosSidecarStore: Send + Sync {
         block_hash: B256,
         digest: B256,
     ) -> Result<TelosSidecarAcceptOutcome, TelosSidecarError>;
+
+    /// Atomically validates accepted-only continuity and promotes one directly chained segment.
+    ///
+    /// Exact retries are idempotent. A failure leaves every lifecycle state unchanged.
+    fn validate_and_mark_accepted_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarAcceptOutcome>, TelosSidecarError>;
 
     /// Atomically removes only the exact unaccepted digest after an `INVALID` result.
     fn remove_pending(
@@ -575,7 +599,7 @@ fn validate_sidecar_continuity_with_visibility(
                 parent_block_hash: parent.envelope.block_hash,
                 expected: expected_number,
                 actual: child.envelope.block_number,
-            })
+            });
         }
         let execution = parent.envelope.extra_fields.execution.as_ref().ok_or_else(|| {
             TelosSidecarError::Validation("parent execution metadata is missing".to_string())
@@ -598,7 +622,7 @@ fn validate_sidecar_continuity_with_visibility(
             block_number: child.envelope.block_number,
             block_hash: child.envelope.block_hash,
             parent_hash: child.envelope.parent_hash,
-        })
+        });
     };
 
     if child_execution.starting_gas_price != expected.0 {
@@ -606,14 +630,14 @@ fn validate_sidecar_continuity_with_visibility(
             block_hash: child.envelope.block_hash,
             expected: expected.0,
             actual: child_execution.starting_gas_price,
-        })
+        });
     }
     if child_execution.starting_revision != expected.1 {
         return Err(TelosSidecarError::RevisionContinuity {
             block_hash: child.envelope.block_hash,
             expected: expected.1,
             actual: child_execution.starting_revision,
-        })
+        });
     }
     Ok(())
 }
@@ -688,18 +712,60 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
             .transpose()?;
 
         if existing_outcome == Some(TelosSidecarPutOutcome::AlreadyAccepted) {
-            return Ok(TelosSidecarDispatchOutcome::AlreadyAccepted)
+            return Ok(TelosSidecarDispatchOutcome::AlreadyAccepted);
         }
 
         validate_sidecar_ingress_in_memory(&state, self.chain, anchor, sidecar)?;
         if existing_outcome == Some(TelosSidecarPutOutcome::AlreadyDispatched) {
-            return Ok(TelosSidecarDispatchOutcome::AlreadyDispatched)
+            return Ok(TelosSidecarDispatchOutcome::AlreadyDispatched);
         }
 
         // Validate every fallible index condition before mutating the lock-protected state. The
         // primary and both indexes then become visible together when this write lock is released.
         write_dispatched_in_memory(&mut state, sidecar, existing.as_ref())?;
         Ok(TelosSidecarDispatchOutcome::Dispatched)
+    }
+
+    fn validate_and_mark_dispatched_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarDispatchOutcome>, TelosSidecarError> {
+        if sidecars.is_empty() {
+            return Err(TelosSidecarError::EmptyBatch);
+        }
+        anchor.validate_for_chain(self.chain)?;
+        let mut state = self.state.write().map_err(|_| TelosSidecarError::LockPoisoned)?;
+        let mut staged = state.clone();
+        let mut outcomes = Vec::with_capacity(sidecars.len());
+
+        for sidecar in sidecars {
+            ensure_chain(self.chain, sidecar.envelope.chain)?;
+            let block_hash = sidecar.envelope.block_hash;
+            let existing = staged.by_hash.get(&block_hash).cloned();
+            let existing_outcome = existing
+                .as_ref()
+                .map(|record| {
+                    validate_in_memory_index(&staged, block_hash, record)?;
+                    compare_existing_for_pending(record, sidecar)
+                })
+                .transpose()?;
+
+            if existing_outcome == Some(TelosSidecarPutOutcome::AlreadyAccepted) {
+                outcomes.push(TelosSidecarDispatchOutcome::AlreadyAccepted);
+                continue;
+            }
+            validate_sidecar_ingress_in_memory(&staged, self.chain, anchor, sidecar)?;
+            if existing_outcome == Some(TelosSidecarPutOutcome::AlreadyDispatched) {
+                outcomes.push(TelosSidecarDispatchOutcome::AlreadyDispatched);
+                continue;
+            }
+            write_dispatched_in_memory(&mut staged, sidecar, existing.as_ref())?;
+            outcomes.push(TelosSidecarDispatchOutcome::Dispatched);
+        }
+
+        *state = staged;
+        Ok(outcomes)
     }
 
     fn put_pending(
@@ -716,7 +782,7 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
             validate_in_memory_index(&state, block_hash, existing)?;
             let outcome = compare_existing_for_pending(existing, sidecar)?;
             if outcome != TelosSidecarPutOutcome::ReplacedPending {
-                return Ok(outcome)
+                return Ok(outcome);
             }
             ensure_candidate_above_finalized_coverage(sidecar, state.finalized)?;
 
@@ -732,7 +798,7 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
                     block_number,
                     block_hash,
                     indexed_hash: Some(block_hash),
-                })
+                });
             }
             if old_parent != parent_hash &&
                 state
@@ -744,7 +810,7 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
                     parent_hash,
                     block_hash,
                     indexed_hash: Some(block_hash),
-                })
+                });
             }
 
             if old_number != block_number {
@@ -776,7 +842,7 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
                 state.by_parent.entry(parent_hash).or_default().insert(block_hash);
             }
             state.by_hash.insert(block_hash, TelosStoredSidecar::pending(sidecar.clone()));
-            return Ok(outcome)
+            return Ok(outcome);
         }
 
         ensure_candidate_above_finalized_coverage(sidecar, state.finalized)?;
@@ -786,14 +852,14 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
                 block_number,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         if state.by_parent.get(&parent_hash).is_some_and(|hashes| hashes.contains(&block_hash)) {
             return Err(TelosSidecarError::CorruptParentIndex {
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         state.by_hash.insert(block_hash, TelosStoredSidecar::pending(sidecar.clone()));
         state.by_number.entry(block_number).or_default().insert(block_hash);
@@ -848,6 +914,58 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
         Ok(TelosSidecarAcceptOutcome::Accepted)
     }
 
+    fn validate_and_mark_accepted_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarAcceptOutcome>, TelosSidecarError> {
+        if sidecars.is_empty() {
+            return Err(TelosSidecarError::EmptyBatch);
+        }
+        anchor.validate_for_chain(self.chain)?;
+        let mut state = self.state.write().map_err(|_| TelosSidecarError::LockPoisoned)?;
+        let mut staged = state.clone();
+        let mut outcomes = Vec::with_capacity(sidecars.len());
+
+        for sidecar in sidecars {
+            ensure_chain(self.chain, sidecar.envelope.chain)?;
+            let block_hash = sidecar.envelope.block_hash;
+            let parent = staged.by_hash.get(&sidecar.envelope.parent_hash);
+            if let Some(parent) = parent {
+                validate_in_memory_index(&staged, sidecar.envelope.parent_hash, parent)?;
+            }
+            let accepted_parent = parent
+                .filter(|record| record.state == TelosSidecarState::Accepted)
+                .map(|record| &record.sidecar);
+            validate_sidecar_against_parent(anchor, sidecar, accepted_parent)?;
+
+            let existing = staged.by_hash.get(&block_hash).ok_or_else(|| {
+                TelosSidecarError::MissingCandidate { block_hash, digest: sidecar.digest() }
+            })?;
+            validate_in_memory_index(&staged, block_hash, existing)?;
+            ensure_candidate_digest(existing, block_hash, sidecar.digest())?;
+            match existing.state {
+                TelosSidecarState::Pending => {
+                    return Err(TelosSidecarError::CandidateNotDispatched {
+                        block_hash,
+                        digest: sidecar.digest(),
+                    })
+                }
+                TelosSidecarState::Dispatched => {
+                    staged.by_hash.get_mut(&block_hash).expect("record checked above").state =
+                        TelosSidecarState::Accepted;
+                    outcomes.push(TelosSidecarAcceptOutcome::Accepted);
+                }
+                TelosSidecarState::Accepted => {
+                    outcomes.push(TelosSidecarAcceptOutcome::AlreadyAccepted);
+                }
+            }
+        }
+
+        *state = staged;
+        Ok(outcomes)
+    }
+
     fn remove_pending(
         &self,
         block_hash: B256,
@@ -855,7 +973,7 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
     ) -> Result<TelosSidecarRemoveOutcome, TelosSidecarError> {
         let mut state = self.state.write().map_err(|_| TelosSidecarError::LockPoisoned)?;
         let Some(existing) = state.by_hash.get(&block_hash) else {
-            return Ok(TelosSidecarRemoveOutcome::AlreadyAbsent)
+            return Ok(TelosSidecarRemoveOutcome::AlreadyAbsent);
         };
         validate_in_memory_index(&state, block_hash, existing)?;
         ensure_candidate_digest(existing, block_hash, digest)?;
@@ -936,7 +1054,7 @@ impl TelosSidecarStore for InMemoryTelosSidecarStore {
                         block_number,
                         block_hash: *hash,
                         indexed_hash: Some(record.sidecar.envelope.block_hash),
-                    })
+                    });
                 }
                 validate_in_memory_index(&state, *hash, &record)?;
                 Ok(record)
@@ -1000,6 +1118,18 @@ impl<DB: Database> TelosSidecarStore for DatabaseTelosSidecarStore<DB> {
         Ok(outcome)
     }
 
+    fn validate_and_mark_dispatched_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarDispatchOutcome>, TelosSidecarError> {
+        let tx = self.db.tx_mut().map_err(database_error)?;
+        let outcomes =
+            validate_and_mark_dispatched_batch_with_transaction(&tx, self.chain, anchor, sidecars)?;
+        tx.commit().map_err(database_error)?;
+        Ok(outcomes)
+    }
+
     fn put_pending(
         &self,
         sidecar: &TelosExecutionSidecar,
@@ -1030,6 +1160,18 @@ impl<DB: Database> TelosSidecarStore for DatabaseTelosSidecarStore<DB> {
         let outcome = mark_accepted_with_transaction(&tx, self.chain, block_hash, digest)?;
         tx.commit().map_err(database_error)?;
         Ok(outcome)
+    }
+
+    fn validate_and_mark_accepted_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarAcceptOutcome>, TelosSidecarError> {
+        let tx = self.db.tx_mut().map_err(database_error)?;
+        let outcomes =
+            validate_and_mark_accepted_batch_with_transaction(&tx, self.chain, anchor, sidecars)?;
+        tx.commit().map_err(database_error)?;
+        Ok(outcomes)
     }
 
     fn remove_pending(
@@ -1144,6 +1286,22 @@ impl<F: DatabaseProviderFactory> TelosSidecarStore for ProviderTelosSidecarStore
         Ok(outcome)
     }
 
+    fn validate_and_mark_dispatched_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarDispatchOutcome>, TelosSidecarError> {
+        let provider = self.factory.database_provider_rw().map_err(provider_error)?;
+        let outcomes = validate_and_mark_dispatched_batch_with_transaction(
+            provider.tx_ref(),
+            self.chain,
+            anchor,
+            sidecars,
+        )?;
+        commit_mdbx_only(provider)?;
+        Ok(outcomes)
+    }
+
     fn put_pending(
         &self,
         sidecar: &TelosExecutionSidecar,
@@ -1176,6 +1334,22 @@ impl<F: DatabaseProviderFactory> TelosSidecarStore for ProviderTelosSidecarStore
             mark_accepted_with_transaction(provider.tx_ref(), self.chain, block_hash, digest)?;
         commit_mdbx_only(provider)?;
         Ok(outcome)
+    }
+
+    fn validate_and_mark_accepted_batch(
+        &self,
+        anchor: &TelosExecutionAnchor,
+        sidecars: &[TelosExecutionSidecar],
+    ) -> Result<Vec<TelosSidecarAcceptOutcome>, TelosSidecarError> {
+        let provider = self.factory.database_provider_rw().map_err(provider_error)?;
+        let outcomes = validate_and_mark_accepted_batch_with_transaction(
+            provider.tx_ref(),
+            self.chain,
+            anchor,
+            sidecars,
+        )?;
+        commit_mdbx_only(provider)?;
+        Ok(outcomes)
     }
 
     fn remove_pending(
@@ -1335,7 +1509,7 @@ impl Encode for TelosSidecarNumberHashKey {
 impl Decode for TelosSidecarNumberHashKey {
     fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
         if value.len() != 40 {
-            return Err(DatabaseError::Decode)
+            return Err(DatabaseError::Decode);
         }
         let block_number =
             u64::from_be_bytes(value[..8].try_into().map_err(|_| DatabaseError::Decode)?);
@@ -1375,7 +1549,7 @@ impl Encode for TelosSidecarParentHashKey {
 impl Decode for TelosSidecarParentHashKey {
     fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
         if value.len() != 64 {
-            return Err(DatabaseError::Decode)
+            return Err(DatabaseError::Decode);
         }
         Ok(Self {
             parent_hash: B256::from_slice(&value[..32]),
@@ -1817,12 +1991,15 @@ pub enum TelosSidecarError {
     /// An in-memory lock was poisoned by a prior panic.
     #[error("Telos in-memory sidecar store lock is poisoned")]
     LockPoisoned,
+    /// A segment lifecycle transition was requested without any sidecars.
+    #[error("Telos sidecar batch cannot be empty")]
+    EmptyBatch,
     /// Reth database operation failed.
     #[error("Telos sidecar database error: {0}")]
     Database(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct InMemoryState {
     by_hash: HashMap<B256, TelosStoredSidecar>,
     by_number: BTreeMap<u64, BTreeSet<B256>>,
@@ -1859,14 +2036,14 @@ fn validate_envelope(envelope: &TelosExecutionSidecarEnvelope) -> Result<(), Tel
         return Err(TelosSidecarError::UnsupportedVersion {
             expected: TELOS_EXECUTION_SIDECAR_VERSION,
             actual: envelope.version,
-        })
+        });
     }
     let transaction_count = usize::try_from(envelope.transaction_count)
         .map_err(|_| TelosSidecarError::TransactionCountOverflow(envelope.transaction_count))?;
     let execution = envelope.extra_fields.execution.as_ref().ok_or_else(|| {
         TelosSidecarError::Validation("execution metadata is missing".to_string())
     })?;
-    validate_extra_fields_for_payload(
+    validate_persisted_extra_fields_for_payload(
         &envelope.extra_fields,
         transaction_count,
         envelope.gas_used,
@@ -1876,13 +2053,6 @@ fn validate_envelope(envelope: &TelosExecutionSidecarEnvelope) -> Result<(), Tel
     )
     .map_err(|error| TelosSidecarError::Validation(error.to_string()))?;
 
-    // Keep the two independently versioned protocol layers explicit in the canonical record.
-    if execution.version != TELOS_EXECUTION_METADATA_VERSION {
-        return Err(TelosSidecarError::Validation(format!(
-            "execution metadata version is {}, expected {}",
-            execution.version, TELOS_EXECUTION_METADATA_VERSION
-        )))
-    }
     Ok(())
 }
 
@@ -1933,7 +2103,7 @@ const fn check_size(actual: usize) -> Result<(), TelosSidecarError> {
         return Err(TelosSidecarError::TooLarge {
             actual,
             maximum: MAX_TELOS_EXECUTION_SIDECAR_BYTES,
-        })
+        });
     }
     Ok(())
 }
@@ -1943,7 +2113,7 @@ fn ensure_chain(
     actual: TelosChainIdentity,
 ) -> Result<(), TelosSidecarError> {
     if expected != actual {
-        return Err(TelosSidecarError::ChainMismatch { expected, actual })
+        return Err(TelosSidecarError::ChainMismatch { expected, actual });
     }
     Ok(())
 }
@@ -1959,10 +2129,10 @@ fn compare_existing_for_pending(
             TelosSidecarState::Pending => TelosSidecarPutOutcome::AlreadyPending,
             TelosSidecarState::Dispatched => TelosSidecarPutOutcome::AlreadyDispatched,
             TelosSidecarState::Accepted => TelosSidecarPutOutcome::AlreadyAccepted,
-        })
+        });
     }
     if existing.state == TelosSidecarState::Pending {
-        return Ok(TelosSidecarPutOutcome::ReplacedPending)
+        return Ok(TelosSidecarPutOutcome::ReplacedPending);
     }
 
     match existing.state {
@@ -1990,7 +2160,7 @@ fn ensure_candidate_digest(
             block_hash,
             requested_digest,
             current_digest: existing.sidecar.digest,
-        })
+        });
     }
     Ok(())
 }
@@ -2001,7 +2171,7 @@ fn ensure_unaccepted(existing: &TelosStoredSidecar) -> Result<(), TelosSidecarEr
             block_hash: existing.sidecar.envelope.block_hash,
             accepted_digest: existing.sidecar.digest,
             requested_digest: existing.sidecar.digest,
-        })
+        });
     }
     Ok(())
 }
@@ -2018,7 +2188,7 @@ const fn ensure_candidate_above_finalized_coverage(
             block_hash: sidecar.envelope.block_hash,
             finalized_number: finalized.block_number,
             finalized_hash: finalized.block_hash,
-        })
+        });
     }
     Ok(())
 }
@@ -2036,7 +2206,7 @@ fn ensure_candidate_extends_coverage(
             block_hash: sidecar.envelope.block_hash,
             expected_parent: coverage.block_hash,
             actual_parent: sidecar.envelope.parent_hash,
-        })
+        });
     }
     Ok(())
 }
@@ -2057,7 +2227,7 @@ fn validate_sidecar_against_parent(
                 parent_block_hash: parent.envelope.block_hash,
                 expected: expected_number,
                 actual: child.envelope.block_number,
-            })
+            });
         }
         terminal_execution_context(parent)?
     } else if child.envelope.parent_hash == anchor.parent_block_hash &&
@@ -2069,7 +2239,7 @@ fn validate_sidecar_against_parent(
             block_number: child.envelope.block_number,
             block_hash: child.envelope.block_hash,
             parent_hash: child.envelope.parent_hash,
-        })
+        });
     };
     validate_starting_execution_context(child, expected)
 }
@@ -2114,7 +2284,7 @@ fn write_dispatched_in_memory(
                 block_number,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         if old_parent != parent_hash &&
             state.by_parent.get(&parent_hash).is_some_and(|hashes| hashes.contains(&block_hash))
@@ -2123,7 +2293,7 @@ fn write_dispatched_in_memory(
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
 
         // Every operation below is infallible after the complete index preflight above.
@@ -2151,14 +2321,14 @@ fn write_dispatched_in_memory(
                 block_number,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         if state.by_parent.get(&parent_hash).is_some_and(|hashes| hashes.contains(&block_hash)) {
             return Err(TelosSidecarError::CorruptParentIndex {
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         state.by_number.entry(block_number).or_default().insert(block_hash);
         state.by_parent.entry(parent_hash).or_default().insert(block_hash);
@@ -2181,11 +2351,15 @@ fn validate_in_memory_index(
         return Err(TelosSidecarError::PrimaryKeyMismatch {
             expected: block_hash,
             actual: record.sidecar.envelope.block_hash,
-        })
+        });
     }
     let block_number = record.sidecar.envelope.block_number;
     if !state.by_number.get(&block_number).is_some_and(|hashes| hashes.contains(&block_hash)) {
-        return Err(TelosSidecarError::CorruptIndex { block_number, block_hash, indexed_hash: None })
+        return Err(TelosSidecarError::CorruptIndex {
+            block_number,
+            block_hash,
+            indexed_hash: None,
+        });
     }
     let parent_hash = record.sidecar.envelope.parent_hash;
     if !state.by_parent.get(&parent_hash).is_some_and(|hashes| hashes.contains(&block_hash)) {
@@ -2193,7 +2367,7 @@ fn validate_in_memory_index(
             parent_hash,
             block_hash,
             indexed_hash: None,
-        })
+        });
     }
     Ok(())
 }
@@ -2207,7 +2381,7 @@ fn collect_unaccepted_subtree_in_memory(
     let mut removals = Vec::new();
     while let Some((parent_hash, block_hash)) = stack.pop() {
         if !seen.insert(block_hash) {
-            return Err(TelosSidecarError::CyclicParentIndex(block_hash))
+            return Err(TelosSidecarError::CyclicParentIndex(block_hash));
         }
         let record = state
             .by_hash
@@ -2218,14 +2392,14 @@ fn collect_unaccepted_subtree_in_memory(
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         validate_in_memory_index(state, block_hash, record)?;
         if record.state == TelosSidecarState::Accepted {
             return Err(TelosSidecarError::AcceptedDescendant {
                 invalid_root: root,
                 accepted_descendant: block_hash,
-            })
+            });
         }
         removals.push(block_hash);
         if let Some(children) = state.by_parent.get(&block_hash) {
@@ -2243,7 +2417,7 @@ fn validate_forkchoice_state_in_memory(
     finalized_block_hash: B256,
 ) -> Result<(), TelosSidecarError> {
     if head_block_hash == B256::ZERO {
-        return Err(TelosSidecarError::ZeroForkchoiceHead)
+        return Err(TelosSidecarError::ZeroForkchoiceHead);
     }
 
     let current_finalized = current_coverage_in_memory(state, anchor)?;
@@ -2274,7 +2448,7 @@ fn resolve_forkchoice_block_in_memory(
     block_hash: B256,
 ) -> Result<TelosFinalizedCoverage, TelosSidecarError> {
     if block_hash == anchor.parent_block_hash {
-        return Ok(anchor_coverage(anchor))
+        return Ok(anchor_coverage(anchor));
     }
     let record = state
         .by_hash
@@ -2305,14 +2479,14 @@ fn validate_forkchoice_ancestry_in_memory(
                 block_hash: current.block_hash,
                 expected_number: current.block_number,
                 actual_number,
-            })
+            });
         }
         if child.state != TelosSidecarState::Accepted {
             return Err(TelosSidecarError::ForkchoiceSidecarNotAccepted {
                 role: "ancestry",
                 block_hash: current.block_hash,
                 state: child.state,
-            })
+            });
         }
 
         let expected_parent_number = current.block_number - 1;
@@ -2337,7 +2511,7 @@ fn validate_forkchoice_ancestry_in_memory(
                 block_hash: parent.block_hash,
                 expected_number: expected_parent_number,
                 actual_number: parent.block_number,
-            })
+            });
         }
         current = parent;
     }
@@ -2355,7 +2529,7 @@ fn validate_forkchoice_record(
             role,
             block_hash,
             state: record.state,
-        })
+        });
     }
     Ok(TelosFinalizedCoverage { block_number: record.sidecar.envelope.block_number, block_hash })
 }
@@ -2370,7 +2544,7 @@ fn validate_forkchoice_ancestor_match(
             descendant_hash: descendant.block_hash,
             expected_ancestor: ancestor.block_hash,
             actual_ancestor: actual.block_hash,
-        })
+        });
     }
     Ok(())
 }
@@ -2381,7 +2555,7 @@ fn finalize_and_prune_in_memory(
     finalized_hash: B256,
 ) -> Result<TelosSidecarPruneOutcome, TelosSidecarError> {
     if finalized_hash == B256::ZERO {
-        return Err(TelosSidecarError::ZeroFinalizedHash)
+        return Err(TelosSidecarError::ZeroFinalizedHash);
     }
 
     let had_marker = state.finalized.is_some();
@@ -2407,7 +2581,7 @@ fn finalize_and_prune_in_memory(
             removed_records: 0,
             removed_bytes: 0,
             retained_canonical_records: 0,
-        })
+        });
     }
 
     validate_canonical_execution_context_in_memory(state, anchor, current, &canonical)?;
@@ -2497,7 +2671,7 @@ fn resolve_finalized_in_memory(
     block_hash: B256,
 ) -> Result<TelosFinalizedCoverage, TelosSidecarError> {
     if block_hash == anchor.parent_block_hash {
-        return Ok(anchor_coverage(anchor))
+        return Ok(anchor_coverage(anchor));
     }
     let record = state
         .by_hash
@@ -2516,7 +2690,7 @@ fn ensure_persisted_canonical_in_memory(
     finalized: TelosFinalizedCoverage,
 ) -> Result<(), TelosSidecarError> {
     if finalized == anchor_coverage(anchor) {
-        return Ok(())
+        return Ok(());
     }
     let indexed_hash = state.persisted_canonical.get(&finalized.block_number).copied();
     if indexed_hash != Some(finalized.block_hash) {
@@ -2524,7 +2698,7 @@ fn ensure_persisted_canonical_in_memory(
             block_number: finalized.block_number,
             block_hash: finalized.block_hash,
             indexed_number: None,
-        })
+        });
     }
     Ok(())
 }
@@ -2540,7 +2714,7 @@ fn canonical_segment_in_memory(
     let mut canonical = BTreeMap::new();
     while expected_number > current.block_number {
         if !seen.insert(block_hash) {
-            return Err(TelosSidecarError::CyclicParentIndex(block_hash))
+            return Err(TelosSidecarError::CyclicParentIndex(block_hash));
         }
         let record = state
             .by_hash
@@ -2559,7 +2733,7 @@ fn canonical_segment_in_memory(
         return Err(TelosSidecarError::FinalizedAncestryMismatch {
             expected_hash: current.block_hash,
             actual_hash: block_hash,
-        })
+        });
     }
     Ok(canonical)
 }
@@ -2600,7 +2774,7 @@ fn collect_prunable_subtree_in_memory(
     let mut seen = BTreeSet::new();
     while let Some((parent_hash, block_hash)) = stack.pop() {
         if !seen.insert(block_hash) {
-            return Err(TelosSidecarError::CyclicParentIndex(block_hash))
+            return Err(TelosSidecarError::CyclicParentIndex(block_hash));
         }
         let record = state
             .by_hash
@@ -2611,14 +2785,14 @@ fn collect_prunable_subtree_in_memory(
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         validate_in_memory_index(state, block_hash, record)?;
         if protected.contains(&block_hash) {
-            return Err(TelosSidecarError::CanonicalPruneAttempt { block_hash })
+            return Err(TelosSidecarError::CanonicalPruneAttempt { block_hash });
         }
         if removals.contains_key(&block_hash) {
-            continue
+            continue;
         }
         removals.insert(block_hash, record.clone());
         if let Some(children) = state.by_parent.get(&block_hash) {
@@ -2643,7 +2817,7 @@ fn validate_coverage_marker(
         return Err(TelosSidecarError::FinalizedCoverageBeforeAnchor {
             marker_number: marker.block_number,
             anchor_number: anchor.parent_block_number,
-        })
+        });
     }
     if marker.block_number == anchor.parent_block_number &&
         marker.block_hash != anchor.parent_block_hash
@@ -2651,7 +2825,7 @@ fn validate_coverage_marker(
         return Err(TelosSidecarError::FinalizedCoverageAnchorMismatch {
             marker_hash: marker.block_hash,
             anchor_hash: anchor.parent_block_hash,
-        })
+        });
     }
     Ok(())
 }
@@ -2666,13 +2840,13 @@ fn validate_finalized_record(
             block_hash: expected.block_hash,
             expected_number: expected.block_number,
             actual_number,
-        })
+        });
     }
     if record.state != TelosSidecarState::Accepted {
         return Err(TelosSidecarError::FinalizedSidecarNotAccepted {
             block_hash: expected.block_hash,
             state: record.state,
-        })
+        });
     }
     Ok(())
 }
@@ -2685,7 +2859,7 @@ fn validate_coverage_advancement(
         return Err(TelosSidecarError::FinalizedRegression {
             current_number: current.block_number,
             new_number: finalized.block_number,
-        })
+        });
     }
     if finalized.block_number == current.block_number && finalized.block_hash != current.block_hash
     {
@@ -2693,7 +2867,7 @@ fn validate_coverage_advancement(
             block_number: current.block_number,
             current_hash: current.block_hash,
             new_hash: finalized.block_hash,
-        })
+        });
     }
     Ok(())
 }
@@ -2708,11 +2882,11 @@ fn persistence_bounded_coverage(
         return Err(TelosSidecarError::FinalizedCoverageAbovePersistedTip {
             coverage_number: current.block_number,
             persisted_number,
-        })
+        });
     }
     let target_number = requested.block_number.min(persisted_number);
     if target_number == current.block_number {
-        return Ok(current)
+        return Ok(current);
     }
     let block_hash = requested_segment.get(&target_number).copied().ok_or(
         TelosSidecarError::FinalizedChainGap {
@@ -2736,14 +2910,14 @@ fn validate_starting_execution_context(
             block_hash: sidecar.envelope.block_hash,
             expected: expected.0,
             actual: execution.starting_gas_price,
-        })
+        });
     }
     if execution.starting_revision != expected.1 {
         return Err(TelosSidecarError::RevisionContinuity {
             block_hash: sidecar.envelope.block_hash,
             expected: expected.1,
             actual: execution.starting_revision,
-        })
+        });
     }
     Ok(())
 }
@@ -2778,7 +2952,7 @@ fn validate_and_mark_dispatched_with_transaction<TX: DbTx + DbTxMut>(
     if let Some(existing) = get_record_by_hash_from_transaction(tx, chain, block_hash)? {
         let outcome = compare_existing_for_pending(&existing, sidecar)?;
         if outcome == TelosSidecarPutOutcome::AlreadyAccepted {
-            return Ok(TelosSidecarDispatchOutcome::AlreadyAccepted)
+            return Ok(TelosSidecarDispatchOutcome::AlreadyAccepted);
         }
     }
 
@@ -2796,6 +2970,22 @@ fn validate_and_mark_dispatched_with_transaction<TX: DbTx + DbTxMut>(
     // set failure drops the transaction and exposes neither a pending row nor partial indexes.
     put_pending_with_transaction(tx, chain, sidecar)?;
     mark_dispatched_with_transaction(tx, chain, block_hash, sidecar.digest)
+}
+
+fn validate_and_mark_dispatched_batch_with_transaction<TX: DbTx + DbTxMut>(
+    tx: &TX,
+    chain: TelosChainIdentity,
+    anchor: &TelosExecutionAnchor,
+    sidecars: &[TelosExecutionSidecar],
+) -> Result<Vec<TelosSidecarDispatchOutcome>, TelosSidecarError> {
+    if sidecars.is_empty() {
+        return Err(TelosSidecarError::EmptyBatch);
+    }
+    let mut outcomes = Vec::with_capacity(sidecars.len());
+    for sidecar in sidecars {
+        outcomes.push(validate_and_mark_dispatched_with_transaction(tx, chain, anchor, sidecar)?);
+    }
+    Ok(outcomes)
 }
 
 fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
@@ -2817,7 +3007,7 @@ fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
         validate_record_index(tx, block_hash, &existing)?;
         let outcome = compare_existing_for_pending(&existing, sidecar)?;
         if outcome != TelosSidecarPutOutcome::ReplacedPending {
-            return Ok(outcome)
+            return Ok(outcome);
         }
         ensure_candidate_above_finalized_coverage(
             sidecar,
@@ -2846,7 +3036,7 @@ fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
                     block_number: old_number,
                     block_hash,
                     indexed_hash: None,
-                })
+                });
             }
             tx.put::<TelosExecutionSidecarsByNumberHash>(index_key, block_hash)
                 .map_err(database_error)?;
@@ -2874,7 +3064,7 @@ fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
                     parent_hash: old_parent,
                     block_hash,
                     indexed_hash: None,
-                })
+                });
             }
             tx.put::<TelosExecutionSidecarsByParentHash>(parent_index_key, block_hash)
                 .map_err(database_error)?;
@@ -2885,7 +3075,7 @@ fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
             TelosStoredSidecar::pending(sidecar.clone()).encode_record(),
         )
         .map_err(database_error)?;
-        return Ok(outcome)
+        return Ok(outcome);
     }
 
     ensure_candidate_above_finalized_coverage(sidecar, finalized_coverage_from_transaction(tx)?)?;
@@ -2897,7 +3087,7 @@ fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
             block_number,
             block_hash,
             indexed_hash: Some(indexed_hash),
-        })
+        });
     }
     if let Some(indexed_hash) =
         tx.get::<TelosExecutionSidecarsByParentHash>(parent_index_key).map_err(database_error)?
@@ -2906,7 +3096,7 @@ fn put_pending_with_transaction<TX: DbTx + DbTxMut>(
             parent_hash,
             block_hash,
             indexed_hash: Some(indexed_hash),
-        })
+        });
     }
 
     tx.put::<TelosExecutionSidecars>(
@@ -2947,6 +3137,35 @@ fn mark_accepted_with_transaction<TX: DbTx + DbTxMut>(
     Ok(TelosSidecarAcceptOutcome::Accepted)
 }
 
+fn validate_and_mark_accepted_batch_with_transaction<TX: DbTx + DbTxMut>(
+    tx: &TX,
+    chain: TelosChainIdentity,
+    anchor: &TelosExecutionAnchor,
+    sidecars: &[TelosExecutionSidecar],
+) -> Result<Vec<TelosSidecarAcceptOutcome>, TelosSidecarError> {
+    if sidecars.is_empty() {
+        return Err(TelosSidecarError::EmptyBatch);
+    }
+    anchor.validate_for_chain(chain)?;
+    let mut outcomes = Vec::with_capacity(sidecars.len());
+    for sidecar in sidecars {
+        ensure_chain(chain, sidecar.envelope.chain)?;
+        let parent = get_record_by_hash_from_transaction(tx, chain, sidecar.envelope.parent_hash)?;
+        let accepted_parent = parent
+            .as_ref()
+            .filter(|record| record.state == TelosSidecarState::Accepted)
+            .map(|record| &record.sidecar);
+        validate_sidecar_against_parent(anchor, sidecar, accepted_parent)?;
+        outcomes.push(mark_accepted_with_transaction(
+            tx,
+            chain,
+            sidecar.envelope.block_hash,
+            sidecar.digest(),
+        )?);
+    }
+    Ok(outcomes)
+}
+
 fn mark_dispatched_with_transaction<TX: DbTx + DbTxMut>(
     tx: &TX,
     chain: TelosChainIdentity,
@@ -2979,7 +3198,7 @@ fn remove_pending_with_transaction<TX: DbTx + DbTxMut>(
     digest: B256,
 ) -> Result<TelosSidecarRemoveOutcome, TelosSidecarError> {
     let Some(record) = tx.get::<TelosExecutionSidecars>(block_hash).map_err(database_error)? else {
-        return Ok(TelosSidecarRemoveOutcome::AlreadyAbsent)
+        return Ok(TelosSidecarRemoveOutcome::AlreadyAbsent);
     };
     let existing = TelosStoredSidecar::decode_record(&record, chain)?;
     validate_record_index(tx, block_hash, &existing)?;
@@ -2996,7 +3215,7 @@ fn remove_pending_with_transaction<TX: DbTx + DbTxMut>(
             return Err(TelosSidecarError::MissingChildPrimary {
                 parent_hash,
                 block_hash: removal_hash,
-            })
+            });
         }
         if !tx
             .delete::<TelosExecutionSidecarsByNumberHash>(index_key, None)
@@ -3006,7 +3225,7 @@ fn remove_pending_with_transaction<TX: DbTx + DbTxMut>(
                 block_number,
                 block_hash: removal_hash,
                 indexed_hash: None,
-            })
+            });
         }
         if !tx
             .delete::<TelosExecutionSidecarsByParentHash>(parent_key, None)
@@ -3016,7 +3235,7 @@ fn remove_pending_with_transaction<TX: DbTx + DbTxMut>(
                 parent_hash,
                 block_hash: removal_hash,
                 indexed_hash: None,
-            })
+            });
         }
     }
     Ok(TelosSidecarRemoveOutcome::RemovedPending)
@@ -3032,7 +3251,7 @@ fn collect_unaccepted_subtree_from_transaction<TX: DbTx>(
     let mut removals = Vec::new();
     while let Some((parent_hash, block_hash)) = stack.pop() {
         if !seen.insert(block_hash) {
-            return Err(TelosSidecarError::CyclicParentIndex(block_hash))
+            return Err(TelosSidecarError::CyclicParentIndex(block_hash));
         }
         let encoded = tx
             .get::<TelosExecutionSidecars>(block_hash)
@@ -3044,14 +3263,14 @@ fn collect_unaccepted_subtree_from_transaction<TX: DbTx>(
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         validate_record_index(tx, block_hash, &record)?;
         if record.state == TelosSidecarState::Accepted {
             return Err(TelosSidecarError::AcceptedDescendant {
                 invalid_root: root,
                 accepted_descendant: block_hash,
-            })
+            });
         }
         removals.push((block_hash, record));
         let children = child_hashes_from_transaction(tx, block_hash)?;
@@ -3070,7 +3289,7 @@ fn validate_forkchoice_state_with_transaction<TX: DbTx>(
 ) -> Result<(), TelosSidecarError> {
     anchor.validate_for_chain(chain)?;
     if head_block_hash == B256::ZERO {
-        return Err(TelosSidecarError::ZeroForkchoiceHead)
+        return Err(TelosSidecarError::ZeroForkchoiceHead);
     }
 
     let current_finalized = current_coverage_from_transaction(
@@ -3126,7 +3345,7 @@ fn resolve_forkchoice_block_from_transaction<TX: DbTx>(
     block_hash: B256,
 ) -> Result<TelosFinalizedCoverage, TelosSidecarError> {
     if block_hash == anchor.parent_block_hash {
-        return Ok(anchor_coverage(anchor))
+        return Ok(anchor_coverage(anchor));
     }
     let record = get_record_by_hash_from_transaction(tx, chain, block_hash)?
         .ok_or(TelosSidecarError::ForkchoiceSidecarMissing { role, block_hash })?;
@@ -3154,14 +3373,14 @@ fn validate_forkchoice_ancestry_from_transaction<TX: DbTx>(
                 block_hash: current.block_hash,
                 expected_number: current.block_number,
                 actual_number,
-            })
+            });
         }
         if child.state != TelosSidecarState::Accepted {
             return Err(TelosSidecarError::ForkchoiceSidecarNotAccepted {
                 role: "ancestry",
                 block_hash: current.block_hash,
                 state: child.state,
-            })
+            });
         }
 
         let expected_parent_number = current.block_number - 1;
@@ -3184,7 +3403,7 @@ fn validate_forkchoice_ancestry_from_transaction<TX: DbTx>(
                 block_hash: parent.block_hash,
                 expected_number: expected_parent_number,
                 actual_number: parent.block_number,
-            })
+            });
         }
         current = parent;
     }
@@ -3200,7 +3419,7 @@ fn finalize_and_prune_with_transaction<TX: DbTx + DbTxMut>(
 ) -> Result<TelosSidecarPruneOutcome, TelosSidecarError> {
     anchor.validate_for_chain(chain)?;
     if finalized_hash == B256::ZERO {
-        return Err(TelosSidecarError::ZeroFinalizedHash)
+        return Err(TelosSidecarError::ZeroFinalizedHash);
     }
 
     let stored_marker = finalized_coverage_from_transaction(tx)?;
@@ -3221,7 +3440,7 @@ fn finalize_and_prune_with_transaction<TX: DbTx + DbTxMut>(
             removed_records: 0,
             removed_bytes: 0,
             retained_canonical_records: 0,
-        })
+        });
     }
 
     validate_canonical_execution_context_from_transaction(tx, chain, anchor, current, &canonical)?;
@@ -3259,7 +3478,7 @@ fn finalize_and_prune_with_transaction<TX: DbTx + DbTxMut>(
         let block_number = record.sidecar.envelope.block_number;
         let parent_hash = record.sidecar.envelope.parent_hash;
         if !tx.delete::<TelosExecutionSidecars>(block_hash, None).map_err(database_error)? {
-            return Err(TelosSidecarError::MissingChildPrimary { parent_hash, block_hash })
+            return Err(TelosSidecarError::MissingChildPrimary { parent_hash, block_hash });
         }
         if !tx
             .delete::<TelosExecutionSidecarsByNumberHash>(
@@ -3272,7 +3491,7 @@ fn finalize_and_prune_with_transaction<TX: DbTx + DbTxMut>(
                 block_number,
                 block_hash,
                 indexed_hash: None,
-            })
+            });
         }
         if !tx
             .delete::<TelosExecutionSidecarsByParentHash>(
@@ -3285,7 +3504,7 @@ fn finalize_and_prune_with_transaction<TX: DbTx + DbTxMut>(
                 parent_hash,
                 block_hash,
                 indexed_hash: None,
-            })
+            });
         }
     }
     write_finalized_coverage(tx, finalized)?;
@@ -3336,7 +3555,7 @@ fn ensure_persisted_canonical_from_transaction<TX: DbTx>(
     finalized: TelosFinalizedCoverage,
 ) -> Result<(), TelosSidecarError> {
     if finalized == anchor_coverage(anchor) {
-        return Ok(())
+        return Ok(());
     }
     let indexed_number =
         tx.get::<tables::HeaderNumbers>(finalized.block_hash).map_err(database_error)?;
@@ -3345,7 +3564,7 @@ fn ensure_persisted_canonical_from_transaction<TX: DbTx>(
             block_number: finalized.block_number,
             block_hash: finalized.block_hash,
             indexed_number,
-        })
+        });
     }
     Ok(())
 }
@@ -3373,7 +3592,7 @@ fn resolve_finalized_from_transaction<TX: DbTx>(
     block_hash: B256,
 ) -> Result<TelosFinalizedCoverage, TelosSidecarError> {
     if block_hash == anchor.parent_block_hash {
-        return Ok(anchor_coverage(anchor))
+        return Ok(anchor_coverage(anchor));
     }
     let record = get_record_by_hash_from_transaction(tx, chain, block_hash)?
         .ok_or(TelosSidecarError::FinalizedSidecarMissing { block_hash })?;
@@ -3395,7 +3614,7 @@ fn canonical_segment_from_transaction<TX: DbTx>(
     let mut canonical = BTreeMap::new();
     while expected_number > current.block_number {
         if !seen.insert(block_hash) {
-            return Err(TelosSidecarError::CyclicParentIndex(block_hash))
+            return Err(TelosSidecarError::CyclicParentIndex(block_hash));
         }
         let record = get_record_by_hash_from_transaction(tx, chain, block_hash)?
             .ok_or(TelosSidecarError::FinalizedSidecarMissing { block_hash })?;
@@ -3411,7 +3630,7 @@ fn canonical_segment_from_transaction<TX: DbTx>(
         return Err(TelosSidecarError::FinalizedAncestryMismatch {
             expected_hash: current.block_hash,
             actual_hash: block_hash,
-        })
+        });
     }
     Ok(canonical)
 }
@@ -3450,7 +3669,7 @@ fn collect_prunable_subtree_from_transaction<TX: DbTx>(
     let mut seen = BTreeSet::new();
     while let Some((parent_hash, block_hash)) = stack.pop() {
         if !seen.insert(block_hash) {
-            return Err(TelosSidecarError::CyclicParentIndex(block_hash))
+            return Err(TelosSidecarError::CyclicParentIndex(block_hash));
         }
         let encoded = tx
             .get::<TelosExecutionSidecars>(block_hash)
@@ -3462,14 +3681,14 @@ fn collect_prunable_subtree_from_transaction<TX: DbTx>(
                 parent_hash,
                 block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         validate_record_index(tx, block_hash, &record)?;
         if protected.contains(&block_hash) {
-            return Err(TelosSidecarError::CanonicalPruneAttempt { block_hash })
+            return Err(TelosSidecarError::CanonicalPruneAttempt { block_hash });
         }
         if removals.contains_key(&block_hash) {
-            continue
+            continue;
         }
         removals.insert(block_hash, record);
         let children = child_hashes_from_transaction(tx, block_hash)?;
@@ -3503,7 +3722,7 @@ fn child_hashes_from_transaction<TX: DbTx>(
                 parent_hash,
                 block_hash: key.block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         children.push(block_hash);
     }
@@ -3519,7 +3738,7 @@ fn validate_record_index<TX: DbTx>(
         return Err(TelosSidecarError::PrimaryKeyMismatch {
             expected: block_hash,
             actual: record.sidecar.envelope.block_hash,
-        })
+        });
     }
     let block_number = record.sidecar.envelope.block_number;
     let index_key = TelosSidecarNumberHashKey::new(block_number, block_hash);
@@ -3570,7 +3789,7 @@ fn get_records_by_number_from_transaction<TX: DbTx>(
                 block_number,
                 block_hash: key.block_hash,
                 indexed_hash: Some(block_hash),
-            })
+            });
         }
         let record = tx
             .get::<TelosExecutionSidecars>(block_hash)
@@ -3584,7 +3803,7 @@ fn get_records_by_number_from_transaction<TX: DbTx>(
                 block_number,
                 block_hash,
                 indexed_hash: Some(record.sidecar.envelope.block_hash),
-            })
+            });
         }
         let parent_hash = record.sidecar.envelope.parent_hash;
         let parent_key = TelosSidecarParentHashKey::new(parent_hash, block_hash);
@@ -3638,8 +3857,8 @@ mod tests {
     use alloy_primitives::{Address, U256};
     use reth_db::{init_db, mdbx::DatabaseArguments, open_db};
     use reth_telos_rpc_engine_api::structs::{
-        TelosAccountStateTableRow, TelosAccountTableRow, TelosExecutionMetadataV3,
-        TelosExtraFieldReceipt,
+        TelosAccountStateTableRow, TelosAccountTableRow, TelosExecutionMetadataV4,
+        TelosExtraFieldReceipt, TELOS_EXECUTION_METADATA_VERSION,
     };
 
     fn chain() -> TelosChainIdentity {
@@ -3687,7 +3906,8 @@ mod tests {
             ]),
             revision_changes: None,
             gasprice_changes: None,
-            execution: Some(TelosExecutionMetadataV3 {
+            execution: Some(TelosExecutionMetadataV4 {
+                native_withdrawals: Some(Vec::new()),
                 version: TELOS_EXECUTION_METADATA_VERSION,
                 block_hash,
                 parent_hash,
@@ -4246,6 +4466,99 @@ mod tests {
     }
 
     #[test]
+    fn atomic_segment_ingress_and_acceptance_are_idempotent() {
+        let snapshot_hash = B256::repeat_byte(0x60);
+        let block7_hash = B256::repeat_byte(0x71);
+        let block8_hash = B256::repeat_byte(0x72);
+        let execution_anchor = anchor(6, snapshot_hash);
+        let store = InMemoryTelosSidecarStore::new(chain());
+        let block7 = sidecar(block7_hash, snapshot_hash, 7);
+        let block8 = sidecar(block8_hash, block7_hash, 8);
+        let segment = [block7.clone(), block8.clone()];
+
+        assert_eq!(
+            store.validate_and_mark_dispatched_batch(&execution_anchor, &segment).unwrap(),
+            vec![TelosSidecarDispatchOutcome::Dispatched, TelosSidecarDispatchOutcome::Dispatched,]
+        );
+        assert_eq!(
+            store.validate_and_mark_dispatched_batch(&execution_anchor, &segment).unwrap(),
+            vec![
+                TelosSidecarDispatchOutcome::AlreadyDispatched,
+                TelosSidecarDispatchOutcome::AlreadyDispatched,
+            ]
+        );
+        assert_eq!(
+            store.validate_and_mark_accepted_batch(&execution_anchor, &segment).unwrap(),
+            vec![TelosSidecarAcceptOutcome::Accepted, TelosSidecarAcceptOutcome::Accepted]
+        );
+        assert_eq!(
+            store.validate_and_mark_accepted_batch(&execution_anchor, &segment).unwrap(),
+            vec![
+                TelosSidecarAcceptOutcome::AlreadyAccepted,
+                TelosSidecarAcceptOutcome::AlreadyAccepted,
+            ]
+        );
+        assert_eq!(store.get_accepted_by_hash(block7_hash).unwrap(), Some(block7));
+        assert_eq!(store.get_accepted_by_hash(block8_hash).unwrap(), Some(block8));
+    }
+
+    #[test]
+    fn failed_atomic_segment_ingress_exposes_none_of_the_segment() {
+        let snapshot_hash = B256::repeat_byte(0x60);
+        let block7_hash = B256::repeat_byte(0x71);
+        let block8_hash = B256::repeat_byte(0x72);
+        let execution_anchor = anchor(6, snapshot_hash);
+        let store = InMemoryTelosSidecarStore::new(chain());
+        let block7 = sidecar(block7_hash, snapshot_hash, 7);
+        let mut wrong_fields = fields(block8_hash, block7_hash, 2);
+        wrong_fields.execution.as_mut().unwrap().starting_revision = 9;
+        let invalid =
+            TelosExecutionSidecar::new(chain(), 8, block8_hash, block7_hash, 2, 42, wrong_fields)
+                .unwrap();
+
+        assert!(matches!(
+            store.validate_and_mark_dispatched_batch(&execution_anchor, &[block7, invalid]),
+            Err(TelosSidecarError::RevisionContinuity { expected: 1, actual: 9, .. })
+        ));
+        assert_eq!(store.get_record_by_hash(block7_hash).unwrap(), None);
+        assert_eq!(store.get_record_by_hash(block8_hash).unwrap(), None);
+        assert!(store.get_records_by_number(7).unwrap().is_empty());
+        assert!(store.get_records_by_number(8).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_atomic_segment_acceptance_leaves_every_entry_dispatched() {
+        let snapshot_hash = B256::repeat_byte(0x60);
+        let block7_hash = B256::repeat_byte(0x71);
+        let block8_hash = B256::repeat_byte(0x72);
+        let execution_anchor = anchor(6, snapshot_hash);
+        let store = InMemoryTelosSidecarStore::new(chain());
+        let block7 = sidecar(block7_hash, snapshot_hash, 7);
+        let block8 = sidecar(block8_hash, block7_hash, 8);
+        let segment = [block7.clone(), block8];
+        store.validate_and_mark_dispatched_batch(&execution_anchor, &segment).unwrap();
+
+        let conflict = TelosExecutionSidecar::new(
+            chain(),
+            8,
+            block8_hash,
+            block7_hash,
+            2,
+            42,
+            fields(block8_hash, block7_hash, 99),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.validate_and_mark_accepted_batch(&execution_anchor, &[block7, conflict]),
+            Err(TelosSidecarError::CandidateDigestMismatch { .. })
+        ));
+        assert_eq!(store.get_dispatched_by_hash(block7_hash).unwrap(), Some(segment[0].clone()));
+        assert_eq!(store.get_dispatched_by_hash(block8_hash).unwrap(), Some(segment[1].clone()));
+        assert_eq!(store.get_accepted_by_hash(block7_hash).unwrap(), None);
+        assert_eq!(store.get_accepted_by_hash(block8_hash).unwrap(), None);
+    }
+
+    #[test]
     fn atomic_ingress_requires_a_direct_child_to_extend_durable_coverage() {
         let snapshot_hash = B256::repeat_byte(0x60);
         let finalized_hash = B256::repeat_byte(0x71);
@@ -4586,6 +4899,45 @@ mod tests {
     }
 
     #[test]
+    fn mdbx_failed_segment_is_absent_after_reopen_and_valid_retry_persists() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("db");
+        let snapshot_hash = B256::repeat_byte(0x60);
+        let block7_hash = B256::repeat_byte(0x71);
+        let block8_hash = B256::repeat_byte(0x72);
+        let execution_anchor = anchor(6, snapshot_hash);
+        let block7 = sidecar(block7_hash, snapshot_hash, 7);
+        let block8 = sidecar(block8_hash, block7_hash, 8);
+        let mut wrong_fields = fields(block8_hash, block7_hash, 2);
+        wrong_fields.execution.as_mut().unwrap().starting_revision = 9;
+        let invalid =
+            TelosExecutionSidecar::new(chain(), 8, block8_hash, block7_hash, 2, 42, wrong_fields)
+                .unwrap();
+
+        let mut database = Arc::new(init_db(&database_path, DatabaseArguments::default()).unwrap());
+        database.create_tables_for::<TelosSidecarTables>().unwrap();
+        let store = DatabaseTelosSidecarStore::new(Arc::clone(&database), chain());
+        assert!(matches!(
+            store.validate_and_mark_dispatched_batch(&execution_anchor, &[block7.clone(), invalid]),
+            Err(TelosSidecarError::RevisionContinuity { expected: 1, actual: 9, .. })
+        ));
+        drop(store);
+        drop(database);
+
+        let mut database = Arc::new(open_db(&database_path, DatabaseArguments::default()).unwrap());
+        database.create_tables_for::<TelosSidecarTables>().unwrap();
+        let store = DatabaseTelosSidecarStore::new(database, chain());
+        assert_eq!(store.get_record_by_hash(block7_hash).unwrap(), None);
+        assert_eq!(store.get_record_by_hash(block8_hash).unwrap(), None);
+
+        let segment = [block7.clone(), block8.clone()];
+        store.validate_and_mark_dispatched_batch(&execution_anchor, &segment).unwrap();
+        store.validate_and_mark_accepted_batch(&execution_anchor, &segment).unwrap();
+        assert_eq!(store.get_accepted_by_hash(block7_hash).unwrap(), Some(block7));
+        assert_eq!(store.get_accepted_by_hash(block8_hash).unwrap(), Some(block8));
+    }
+
+    #[test]
     fn mdbx_atomic_ingress_racing_invalidation_persists_no_orphan() {
         use std::{sync::Barrier, thread};
 
@@ -4812,5 +5164,19 @@ mod tests {
             through8.finalized,
             TelosFinalizedCoverage { block_number: 8, block_hash: block8_hash }
         );
+    }
+
+    #[test]
+    fn accepted_v3_sidecar_retains_canonical_bytes_and_digest() {
+        let mut envelope = sidecar(B256::repeat_byte(1), B256::ZERO, 1).envelope().clone();
+        let metadata = envelope.extra_fields.execution.as_mut().unwrap();
+        metadata.version = 3;
+        metadata.native_withdrawals = None;
+        let old = TelosExecutionSidecar::from_envelope(envelope).unwrap();
+        let encoded = old.canonical_bytes();
+        assert!(!std::str::from_utf8(encoded).unwrap().contains("native_withdrawals"));
+        let decoded = TelosExecutionSidecar::from_canonical_bytes(encoded).unwrap();
+        assert_eq!(decoded.digest(), old.digest());
+        assert_eq!(decoded.canonical_bytes(), old.canonical_bytes());
     }
 }

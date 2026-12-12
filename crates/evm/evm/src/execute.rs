@@ -592,6 +592,19 @@ where
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
+        if let Some(mut result) = self
+            .strategy_factory
+            .try_execute_block_without_evm(block.sealed_block(), &mut self.db)?
+        {
+            self.strategy_factory.reconcile_block_execution(
+                block.sealed_block(),
+                &mut self.db,
+                &mut result,
+            )?;
+            self.db.merge_transitions(BundleRetention::Reverts);
+            return Ok(result);
+        }
+
         let mut executor = self
             .strategy_factory
             .executor_for_block(&mut self.db, block)

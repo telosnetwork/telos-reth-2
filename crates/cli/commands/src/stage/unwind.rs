@@ -4,6 +4,7 @@ use crate::{
     common::{AccessRights, CliNodeTypes, Environment, EnvironmentArgs},
     stage::CliNodeComponents,
 };
+use alloy_consensus::BlockHeader;
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::B256;
 use clap::{Parser, Subcommand};
@@ -15,10 +16,12 @@ use reth_db::DatabaseEnv;
 use reth_downloaders::{bodies::noop::NoopBodiesDownloader, headers::noop::NoopHeaderDownloader};
 use reth_evm::ConfigureEvm;
 use reth_exex::ExExManagerHandle;
-use reth_provider::{providers::ProviderNodeTypes, BlockNumReader, ProviderFactory};
+use reth_provider::{
+    providers::ProviderNodeTypes, BlockNumReader, HeaderProvider, ProviderFactory,
+};
 use reth_stages::{
     sets::{DefaultStages, OfflineStages},
-    stages::ExecutionStage,
+    stages::{ExecutionStage, MerkleStage},
     ExecutionStageThresholds, Pipeline, StageSet,
 };
 use reth_static_file::StaticFileProducer;
@@ -39,6 +42,14 @@ pub struct Command<C: ChainSpecParser> {
     /// unwound.
     #[arg(long)]
     offline: bool,
+
+    /// Require this exact computed trie root instead of the target header's state root.
+    ///
+    /// This is intended only for explicit maintenance on chains whose canonical headers contain
+    /// placeholder state roots. It requires an exact hash target and preserves fail-closed root
+    /// validation against the supplied value.
+    #[arg(long)]
+    expected_unwind_state_root: Option<B256>,
 }
 
 impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C> {
@@ -55,7 +66,28 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
         let Environment { provider_factory, config, data_dir: _ } =
             self.env.init::<N>(AccessRights::RW, runtime)?;
 
+        if self.expected_unwind_state_root.is_some() && !self.command.has_exact_hash_target() {
+            eyre::bail!("--expected-unwind-state-root requires an exact to-block hash target");
+        }
+        if self.expected_unwind_state_root == Some(B256::ZERO) {
+            eyre::bail!("--expected-unwind-state-root cannot be zero");
+        }
+
         let target = self.command.unwind_target(provider_factory.clone())?;
+
+        if let Some(expected_unwind_state_root) = self.expected_unwind_state_root {
+            let target_header = provider_factory
+                .provider()?
+                .header_by_number(target)?
+                .ok_or_else(|| eyre::eyre!("Target block header not found: {target}"))?;
+            info!(
+                target: "reth::cli",
+                target,
+                ?expected_unwind_state_root,
+                header_state_root = ?target_header.state_root(),
+                "using an explicit expected trie root for unwind validation"
+            );
+        }
 
         let components = components(provider_factory.chain_spec());
 
@@ -88,6 +120,12 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
     ) -> Result<Pipeline<N>, eyre::Error> {
         let stage_conf = &config.stages;
         let prune_modes = config.prune.segments.clone();
+        let merkle_unwind = || {
+            self.expected_unwind_state_root.map_or_else(
+                MerkleStage::default_unwind,
+                MerkleStage::unwind_with_expected_state_root,
+            )
+        };
 
         let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
 
@@ -100,7 +138,8 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
                     prune_modes.clone(),
                 )
                 .builder()
-                .disable(reth_stages::StageId::SenderRecovery),
+                .disable(reth_stages::StageId::SenderRecovery)
+                .set(merkle_unwind()),
             )
         } else {
             Pipeline::<N>::builder().with_tip_sender(tip_tx).add_stages(
@@ -115,6 +154,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
                     prune_modes.clone(),
                     None,
                 )
+                .set(merkle_unwind())
                 .set(ExecutionStage::new(
                     evm_config,
                     Arc::new(NoopConsensus::default()),
@@ -159,6 +199,10 @@ enum Subcommands {
 }
 
 impl Subcommands {
+    fn has_exact_hash_target(&self) -> bool {
+        matches!(self, Self::ToBlock { target: BlockHashOrNumber::Hash(_) })
+    }
+
     /// Returns the block to unwind to. The returned block will stay in database.
     fn unwind_target<N: ProviderNodeTypes<DB = DatabaseEnv>>(
         &self,
@@ -218,5 +262,32 @@ mod tests {
         ]);
         assert_eq!(cmd.command, Subcommands::ToBlock { target: BlockHashOrNumber::Number(100) });
         assert_eq!(cmd.env.chain.chain_id(), SEPOLIA.chain_id());
+    }
+
+    #[test]
+    fn expected_state_root_requires_an_exact_hash_target() {
+        let root = B256::repeat_byte(0x11);
+        let cmd = Command::<EthereumChainSpecParser>::parse_from([
+            "reth",
+            "--datadir",
+            "dir",
+            "--expected-unwind-state-root",
+            &root.to_string(),
+            "to-block",
+            &B256::repeat_byte(0x22).to_string(),
+        ]);
+        assert_eq!(cmd.expected_unwind_state_root, Some(root));
+        assert!(cmd.command.has_exact_hash_target());
+
+        let cmd = Command::<EthereumChainSpecParser>::parse_from([
+            "reth",
+            "--datadir",
+            "dir",
+            "--expected-unwind-state-root",
+            &root.to_string(),
+            "to-block",
+            "100",
+        ]);
+        assert!(!cmd.command.has_exact_hash_target());
     }
 }

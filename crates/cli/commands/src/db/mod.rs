@@ -139,7 +139,12 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> Command<C>
                 });
             }
             Subcommands::Copy(command) => {
-                db_exec!(self.env, tool, N, AccessRights::RO, {
+                let access_rights = if command.skip_consistency_checks() {
+                    AccessRights::RoInconsistent
+                } else {
+                    AccessRights::RO
+                };
+                db_exec!(self.env, tool, N, access_rights, {
                     command.execute(tool.provider_factory.db_ref())?;
                 });
             }

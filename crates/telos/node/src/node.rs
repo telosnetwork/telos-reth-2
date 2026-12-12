@@ -117,7 +117,7 @@ impl TelosNode {
     }
 }
 
-/// Builds Ethereum header validation with Telos's nondecreasing timestamp rule.
+/// Builds header validation with Telos timestamp and gas-limit transition policy.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TelosConsensusBuilder;
 
@@ -138,7 +138,10 @@ const fn telos_consensus<ChainSpec>(chain_spec: Arc<ChainSpec>) -> EthBeaconCons
 where
     ChainSpec: EthChainSpec + EthereumHardforks,
 {
-    EthBeaconConsensus::new(chain_spec).with_allow_equal_timestamps(true)
+    // Telos derives each limit from transaction gas and preceding receipts, not its parent.
+    EthBeaconConsensus::new(chain_spec)
+        .with_allow_equal_timestamps(true)
+        .with_skip_gas_limit_ramp_check(true)
 }
 
 impl NodeTypes for TelosNode {
@@ -310,6 +313,91 @@ mod tests {
                 parent_timestamp,
             })
             if timestamp == TIMESTAMP - 1 && parent_timestamp == TIMESTAMP
+        ));
+    }
+
+    #[test]
+    fn telos_accepts_historical_dynamic_gas_limit_transitions() {
+        const DEFAULT_LIMIT: u64 = 0x7fff_ffff;
+        const HISTORICAL_LIMIT: u64 = 10_000_000_000;
+        const TIMESTAMP: u64 = 1_714_416_642;
+        let chain_spec = Arc::new(ChainSpec::default());
+        let telos = telos_consensus(chain_spec.clone());
+        let ethereum = EthBeaconConsensus::new(chain_spec).with_allow_equal_timestamps(true);
+
+        for (parent_limit, child_limit) in
+            [(DEFAULT_LIMIT, HISTORICAL_LIMIT), (HISTORICAL_LIMIT, DEFAULT_LIMIT)]
+        {
+            let parent = reth_primitives_traits::SealedHeader::seal_slow(Header {
+                number: 338_891_986,
+                timestamp: TIMESTAMP,
+                gas_limit: parent_limit,
+                ..Default::default()
+            });
+            let child = reth_primitives_traits::SealedHeader::seal_slow(Header {
+                parent_hash: parent.hash(),
+                number: parent.number + 1,
+                timestamp: TIMESTAMP,
+                gas_limit: child_limit,
+                ..Default::default()
+            });
+
+            assert!(telos.validate_header_against_parent(&child, &parent).is_ok());
+            assert!(matches!(
+                ethereum.validate_header_against_parent(&child, &parent),
+                Err(reth_consensus::ConsensusError::GasLimitInvalidIncrease { .. } |
+                    reth_consensus::ConsensusError::GasLimitInvalidDecrease { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn dynamic_gas_limit_does_not_relax_parent_or_gas_usage_validation() {
+        const TIMESTAMP: u64 = 1_714_416_642;
+        const GAS_LIMIT: u64 = 10_000_000_000;
+        let consensus = telos_consensus(Arc::new(ChainSpec::default()));
+        let parent = reth_primitives_traits::SealedHeader::seal_slow(Header {
+            number: 338_891_986,
+            timestamp: TIMESTAMP,
+            gas_limit: 0x7fff_ffff,
+            ..Default::default()
+        });
+        let header = Header {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            timestamp: TIMESTAMP,
+            gas_limit: GAS_LIMIT,
+            ..Default::default()
+        };
+
+        for invalid in [
+            Header { parent_hash: Default::default(), ..header.clone() },
+            Header { number: parent.number, ..header.clone() },
+            Header { timestamp: TIMESTAMP - 1, ..header.clone() },
+        ] {
+            assert!(consensus
+                .validate_header_against_parent(
+                    &reth_primitives_traits::SealedHeader::seal_slow(invalid),
+                    &parent,
+                )
+                .is_err());
+        }
+
+        let excessive = reth_primitives_traits::SealedHeader::seal_slow(Header {
+            gas_used: GAS_LIMIT + 1,
+            ..header.clone()
+        });
+        assert!(matches!(
+            consensus.validate_header(&excessive),
+            Err(reth_consensus::ConsensusError::HeaderGasUsedExceedsGasLimit { .. })
+        ));
+        let oversized = reth_primitives_traits::SealedHeader::seal_slow(Header {
+            gas_limit: u64::MAX,
+            ..header
+        });
+        assert!(matches!(
+            consensus.validate_header(&oversized),
+            Err(reth_consensus::ConsensusError::HeaderGasLimitExceedsMax { .. })
         ));
     }
 

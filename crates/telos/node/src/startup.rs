@@ -401,7 +401,7 @@ mod tests {
     };
     use alloy_primitives::U256;
     use reth_telos_rpc_engine_api::structs::{
-        TelosEngineApiExtraFields, TelosExecutionMetadataV3, TELOS_EXECUTION_METADATA_VERSION,
+        TelosEngineApiExtraFields, TelosExecutionMetadataV4, TELOS_EXECUTION_METADATA_VERSION,
     };
     use std::{collections::BTreeMap, sync::Mutex};
 
@@ -499,7 +499,8 @@ mod tests {
                 statediffs_accountstate: Some(Vec::new()),
                 revision_changes: None,
                 gasprice_changes: None,
-                execution: Some(TelosExecutionMetadataV3 {
+                execution: Some(TelosExecutionMetadataV4 {
+                    native_withdrawals: Some(Vec::new()),
                     version: TELOS_EXECUTION_METADATA_VERSION,
                     block_hash,
                     parent_hash,

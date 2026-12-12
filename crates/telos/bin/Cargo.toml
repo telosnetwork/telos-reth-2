@@ -25,9 +25,11 @@ reth-cli-runner.workspace = true
 reth-chainspec.workspace = true
 reth-db-api.workspace = true
 reth-db-common.workspace = true
+reth-db = { workspace = true, features = ["mdbx"] }
 reth-fs-util.workspace = true
 reth-primitives-traits.workspace = true
 reth-stages.workspace = true
+reth-stages-types.workspace = true
 reth-tasks.workspace = true
 reth-trie.workspace = true
 reth-trie-db.workspace = true
@@ -35,6 +37,7 @@ reth-trie-db.workspace = true
 # telos
 reth-node-telos.workspace = true
 reth-telos-rpc.workspace = true
+reth-telos-rpc-engine-api.workspace = true
 
 # cli
 clap = { workspace = true, features = ["derive", "env"] }

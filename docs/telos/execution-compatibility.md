@@ -69,7 +69,7 @@ path, and receipt behavior are implemented and qualified together.
 The reproducible ranges and scanner provenance are preserved in the
 [canonical transaction-type audit](./transaction-type-audit.md).
 
-Gas price and revision are fork-specific chain state, not process-global settings. V3 metadata and
+Gas price and revision are fork-specific chain state, not process-global settings. V4 metadata and
 the durable sidecar store persist each block's starting values and ordered transaction-boundary
 changes, bind them to the exact parent hash, and validate continuity across forks, unwind, and
 restart. Boundary `transaction_count` means after the final transaction and establishes the child's
@@ -90,7 +90,7 @@ storage, receipt, and gas mismatches must reject the block, not overlay or repla
 Only separately specified native effects, currently terminal `create` nonce-one materialization,
 may change state after validation.
 
-The Engine extension accepts ordered gas-price and revision changes only through payload-bound V3
+The Engine extension accepts ordered gas-price and revision changes only through payload-bound V4
 metadata; the ambiguous legacy scalar fields remain rejected. Opening canonical startup only on an
 exact qualification candidate makes the live checks possible without treating an unqualified build
 as a production-approved client.
@@ -122,3 +122,10 @@ Until that evidence exists, the port is an implemented and tested release candid
 production-approved Telos execution client. Qualifying canonical forward execution does not by
 itself open `TELOS_RPC_REPLAY_READY`; replay, `debug`, `trace`, and `ots` remain disabled until their
 own historical parity evidence is complete.
+
+Native withdrawals are identified by the V4 sidecar's `native_withdrawals` indexes. Synthetic
+chain-ID-3 signatures also represent unsigned native raw payments, including payments to address
+zero. Treating every such payment as a burn incorrectly suppresses a native zero-account credit;
+testnet native block 446855011 supplies a concrete 50 TLOS regression. A marked withdrawal must
+also have the translator's exact synthetic shape (nonce zero, gas price zero, 21,000 gas, empty
+input, nonzero sender and zero recipient). State reconciliation remains strict for both cases.
