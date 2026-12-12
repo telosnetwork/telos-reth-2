@@ -54,4 +54,13 @@ shellcheck ops/scripts/*
 systemd-analyze verify ops/systemd/*.service ops/systemd/*.timer
 promtool check rules ops/prometheus/alerts.yml
 promtool check config ops/prometheus/scrape.example.yml
+python3 ops/tests/test_service_lifecycle.py
 ```
+
+On a disposable systemd VM, run
+`sudo env TELOS_DISPOSABLE_LIFECYCLE_VM=1 python3 ops/tests/test_service_lifecycle.py --native`.
+This exercises the service dependency and restart policy with synthetic processes: a readiness
+timeout must not stop ingestion, a disconnected feed restarts only the companion, and a planned
+execution restart restarts its active companion. It does not exercise Telos binaries, the SHiP
+protocol, database durability, or release qualification. A separate fixture verifies systemd
+restarts execution after SIGKILL and leaves the companion active.

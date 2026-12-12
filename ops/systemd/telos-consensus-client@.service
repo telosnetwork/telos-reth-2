@@ -2,6 +2,7 @@
 Description=Telos consensus companion (%i)
 Documentation=https://github.com/telosnetwork/telos-reth-2/blob/main/docs/telos/operations.md
 Requires=telos-reth@%i.service
+PartOf=telos-reth@%i.service
 After=network-online.target telos-reth@%i.service
 Wants=network-online.target
 StartLimitIntervalSec=15min

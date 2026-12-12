@@ -246,6 +246,7 @@ jobs:
           python3 ops/tests/test_restore_transaction.py
           python3 ops/tests/test_history_router_assets.py
           python3 ops/tests/test_history_router_readiness.py
+          python3 ops/tests/test_service_lifecycle.py
           bash ops/tests/test_snapshot_data_verification.sh
           python3 - <<'PY'
           from hashlib import sha256
@@ -305,6 +306,8 @@ jobs:
           systemd-sysusers --dry-run "$GITHUB_WORKSPACE/ops/sysusers.d/telos-reth.conf"
           sudo systemd-sysusers "$GITHUB_WORKSPACE/ops/sysusers.d/telos-reth.conf"
           systemd-analyze verify ops/systemd/*.service ops/systemd/*.timer
+          sudo env TELOS_DISPOSABLE_LIFECYCLE_VM=1 \
+            python3 ops/tests/test_service_lifecycle.py --native
           sudo env TELOS_RESTORE_INTEGRATION_DISPOSABLE_CI=1 \
             bash ops/tests/test_restore_integration.sh
 
