@@ -1,5 +1,8 @@
 //! Loopback HTTP entrypoint for the Telos retained-history JSON-RPC router.
 
+// The HTTP connection service nests tower and Hyper futures inside the Tokio task.
+#![recursion_limit = "256"]
+
 use clap::Parser;
 use http::{header::CONTENT_TYPE, Method, Request, Response, StatusCode};
 use http_body::Body;

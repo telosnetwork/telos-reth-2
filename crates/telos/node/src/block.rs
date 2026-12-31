@@ -47,7 +47,7 @@ pub struct TelosBlockExecutorFactory<C> {
 
 impl<C> TelosBlockExecutorFactory<C> {
     /// Creates a factory for the given chain specification.
-    pub fn new(chain_spec: Arc<C>) -> Self {
+    pub const fn new(chain_spec: Arc<C>) -> Self {
         Self {
             inner: EthBlockExecutorFactory::new_with_evm_factory(chain_spec, TelosExecutorFactory),
         }

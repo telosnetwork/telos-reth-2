@@ -1415,7 +1415,7 @@ where
             }),
         };
 
-        Ok(self.new_payload_v3_metered(payload.into()).await?)
+        self.new_payload_v3_metered(payload.into()).await
     }
 
     /// Handler for `engine_newPayloadV4`
@@ -1442,7 +1442,7 @@ where
             ),
         };
 
-        Ok(self.new_payload_v4_metered(payload.into()).await?)
+        self.new_payload_v4_metered(payload.into()).await
     }
 
     /// Handler for `engine_newPayloadV5`
