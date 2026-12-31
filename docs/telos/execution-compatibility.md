@@ -4,7 +4,7 @@
 
 Reth 2.12.1 uses EVM2 for block execution, state accumulation, and storage integration.
 The Telos executor uses the authenticated sidecar to select the transaction context and runs the
-Telos opcode, fee, and frame rules in revm 43. It validates receipts, gas use, and state changes
+Telos opcode, fee, and frame rules in revm `43.0.3`. It validates receipts, gas use, and state changes
 against the sidecar before returning a block result. The adapter accepts the pre-Paris
 environments used by the Telos chain specifications and legacy transaction envelopes.
 

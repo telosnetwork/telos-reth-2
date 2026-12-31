@@ -1,4 +1,4 @@
-//! Telos transaction validation and fee handling for revm 41.
+//! Telos transaction validation and fee handling for the revm backend.
 
 use crate::{execution::TelosEvmContext, frame::TelosEvmInner};
 use alloy_primitives::{TxKind, U256};

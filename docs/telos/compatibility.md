@@ -12,7 +12,7 @@ created by a different storage schema are not supported deployment inputs.
 | Upstream Reth | `v2.12.1` / `749867fecaafa39bdc1b176976df0cee2c8f8f37` | Source baseline |
 | `telos-consensus-client` | `agent/reth-v2-sidecars` / `8a3000cd83b2d1c3d84c812517dd888995f2eee0` | Retains execution branches for restart/reorg recovery, accepts required Engine capabilities as a subset of a backend capability superset, and preserves Engine RPC errors and clean shutdown; release approval requires passing CI, a byte-identical artifact rebuild, and paired live evidence |
 | Telos extra fields | V3 execution metadata, second `engine_newPayloadV1` parameter | Implemented by the pinned candidate pair |
-| Telos EVM backend | Telos revm 43 transaction rules behind the Reth EVM2 executor | Exact-build live qualification and signed release approval required; diagnostic replay remains closed |
+| Telos EVM backend | Telos transaction rules on revm `43.0.3` behind the Reth EVM2 executor | Exact-build live qualification and signed release approval required; diagnostic replay remains closed |
 | Reth database | Storage V2 created by this client version | The signed release record must carry restore-test evidence |
 | Bootstrap snapshot | Mainnet sparse candidate at EVM block `479294328`; manifest SHA-256 `c3517da39d0ee8003434ce1e8ed5f304562a86656da1c666b1609a9ea2ae342e` | The signed release record must carry import, catch-up, restore, and live parity evidence |
 | Historical RPC | `telos-rpc-router` plus an independently copied and fed archive | Boundary and historical block/state/receipt/log witnesses gate compatibility; the incumbent remains untouched during qualification but is not the router backend |

@@ -1,4 +1,4 @@
-//! Telos transaction execution context for revm 41.
+//! Telos transaction execution context for the revm backend.
 
 use crate::{frame::TelosEvmInner, handler::TelosHandler, instructions::telos_instructions};
 
