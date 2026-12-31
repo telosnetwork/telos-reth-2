@@ -142,6 +142,7 @@ impl TelosFrame {
             bytecode_address: Some(inputs.bytecode_address),
             input: inputs.input.clone(),
             call_value: inputs.value.get(),
+            depth,
         };
         let is_static = inputs.is_static;
         let gas_limit = inputs.gas_limit;
@@ -220,6 +221,7 @@ impl TelosFrame {
                     output: Bytes::new(),
                 },
                 address: None,
+                charged_create_state_gas: false,
             })))
         };
 
@@ -266,6 +268,7 @@ impl TelosFrame {
             bytecode_address: None,
             input: CallInput::Bytes(Bytes::new()),
             call_value: inputs.value(),
+            depth,
         };
         let gas_limit = inputs.gas_limit();
 

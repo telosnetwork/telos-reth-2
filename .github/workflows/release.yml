@@ -20,7 +20,7 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
   IMAGE_NAME: ghcr.io/telosnetwork/telos-reth
-  RUST_VERSION: "1.95.0"
+  RUST_VERSION: "1.100.0"
 
 jobs:
   metadata:

@@ -6,7 +6,7 @@ use crate::{
     },
     PrunerError,
 };
-use alloy_primitives::BlockNumber;
+use alloy_primitives::{map::HashMap, BlockNumber};
 use reth_db_api::{models::ShardedKey, tables, transaction::DbTxMut};
 use reth_provider::{
     changeset_walker::StaticFileAccountChangesetWalker, DBProvider, EitherWriter,
@@ -17,7 +17,6 @@ use reth_prune_types::{
 };
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{ChangeSetReader, StorageSettingsCache};
-use rustc_hash::FxHashMap;
 use tracing::{instrument, trace};
 
 /// Number of account history tables to prune in one step.
@@ -64,6 +63,20 @@ where
         ret(level = "trace")
     )]
     fn prune(&self, provider: &Provider, input: PruneInput) -> Result<SegmentOutput, PrunerError> {
+        let storage_v2 = provider.cached_storage_settings().storage_v2;
+
+        // Delete the changeset jars of earlier runs here, not at the end of the run that pruned
+        // their history shards. The previous checkpoint comes from committed state, so those
+        // shards are pruned durably. A missing jar reads as empty blocks, so a jar deleted before
+        // the checkpoint commit would leave its shards unpruned. Each run also retries the jars
+        // that an interrupted deletion left.
+        if storage_v2 {
+            provider.static_file_provider().delete_segment_below_block(
+                StaticFileSegment::AccountChangeSets,
+                input.get_start_next_block_range(),
+            )?;
+        }
+
         let range = match input.get_next_block_range() {
             Some(range) => range,
             None => {
@@ -74,7 +87,7 @@ where
         let range_end = *range.end();
 
         // Check where account history indices are stored
-        if provider.cached_storage_settings().storage_v2 {
+        if storage_v2 {
             return self.prune_rocksdb(provider, input, range, range_end);
         }
 
@@ -122,18 +135,24 @@ impl AccountHistory {
         // / 2`, so 8750 entries. Each entry is `160 bit + 64 bit`, so the total
         // size should be up to ~0.25MB + some hashmap overhead. `blocks_since_last_run` is
         // additionally limited by the `max_reorg_depth`, so no OOM is expected here.
-        let mut highest_deleted_accounts = FxHashMap::default();
+        let mut highest_deleted_accounts = HashMap::default();
         let mut last_changeset_pruned_block = None;
         let mut pruned_changesets = 0;
         let mut done = true;
 
         let walker = StaticFileAccountChangesetWalker::new(provider, range);
         for result in walker {
-            if limiter.is_limit_reached() {
+            let (block_number, changeset) = result?;
+            // The walk itself deletes nothing, so an interrupted block cannot be resumed: giving
+            // up the budget inside block N reports checkpoint N-1 and the next run rereads the
+            // same entries, forever. Stop on block boundaries only, overshooting the budget by at
+            // most the rest of one block.
+            if limiter.is_limit_reached() &&
+                last_changeset_pruned_block.is_some_and(|last| last != block_number)
+            {
                 done = false;
                 break;
             }
-            let (block_number, changeset) = result?;
             highest_deleted_accounts.insert(changeset.address, block_number);
             last_changeset_pruned_block = Some(block_number);
             pruned_changesets += 1;
@@ -197,7 +216,7 @@ impl AccountHistory {
         // ~0.25MB + some hashmap overhead. `blocks_since_last_run` is additionally limited by the
         // `max_reorg_depth`, so no OOM is expected here.
         let mut last_changeset_pruned_block = None;
-        let mut highest_deleted_accounts = FxHashMap::default();
+        let mut highest_deleted_accounts = HashMap::default();
         let (pruned_changesets, done) =
             provider.tx_ref().prune_table_with_range::<tables::AccountChangeSets>(
                 range,
@@ -210,9 +229,19 @@ impl AccountHistory {
             )?;
         trace!(target: "pruner", pruned = %pruned_changesets, %done, "Pruned account history (changesets from database)");
 
+        // The table walk can stop in the middle of a block, so the interrupted block has to be
+        // pruned again on the next run.
+        let last_pruned_block = last_changeset_pruned_block.map(|block_number| {
+            if done {
+                block_number
+            } else {
+                block_number.saturating_sub(1)
+            }
+        });
+
         let result = HistoryPruneResult {
             highest_deleted: highest_deleted_accounts,
-            last_pruned_block: last_changeset_pruned_block,
+            last_pruned_block,
             pruned_count: pruned_changesets,
             done,
         };
@@ -253,7 +282,7 @@ impl AccountHistory {
             ))
         }
 
-        let mut highest_deleted_accounts = FxHashMap::default();
+        let mut highest_deleted_accounts = HashMap::<_, _>::default();
         let mut last_changeset_pruned_block = None;
         let mut changesets_processed = 0usize;
         let mut done = true;
@@ -263,11 +292,17 @@ impl AccountHistory {
         // to determine which history shard entries need pruning.
         let walker = StaticFileAccountChangesetWalker::new(provider, range);
         for result in walker {
-            if limiter.is_limit_reached() {
+            let (block_number, changeset) = result?;
+            // Static file changesets are not deleted here, so an interrupted block cannot be
+            // resumed: giving up the budget inside block N reports checkpoint N-1 and the next run
+            // rereads the same entries, forever. Stop on block boundaries only, overshooting the
+            // budget by at most the rest of one block.
+            if limiter.is_limit_reached() &&
+                last_changeset_pruned_block.is_some_and(|last| last != block_number)
+            {
                 done = false;
                 break;
             }
-            let (block_number, changeset) = result?;
             highest_deleted_accounts.insert(changeset.address, block_number);
             last_changeset_pruned_block = Some(block_number);
             changesets_processed += 1;
@@ -275,9 +310,7 @@ impl AccountHistory {
         }
         trace!(target: "pruner", processed = %changesets_processed, %done, "Scanned account changesets from static files");
 
-        let last_changeset_pruned_block = last_changeset_pruned_block
-            .map(|block_number| if done { block_number } else { block_number.saturating_sub(1) })
-            .unwrap_or(range_end);
+        let last_changeset_pruned_block = last_changeset_pruned_block.unwrap_or(range_end);
 
         // Prune RocksDB history shards for affected accounts
         let mut deleted_shards = 0usize;
@@ -301,18 +334,6 @@ impl AccountHistory {
         })?;
         trace!(target: "pruner", deleted = deleted_shards, updated = updated_shards, %done, "Pruned account history (RocksDB indices)");
 
-        // Delete static file jars only when fully processed. During provider.commit(), RocksDB
-        // batch is committed before the MDBX checkpoint. If crash occurs after RocksDB commit
-        // but before MDBX commit, on restart the pruner checkpoint indicates data needs
-        // re-pruning, but the RocksDB shards are already pruned - this is safe because pruning
-        // is idempotent (re-pruning already-pruned shards is a no-op).
-        if done {
-            provider.static_file_provider().delete_segment_below_block(
-                StaticFileSegment::AccountChangeSets,
-                last_changeset_pruned_block + 1,
-            )?;
-        }
-
         let progress = limiter.progress(done);
 
         Ok(SegmentOutput {
@@ -330,17 +351,26 @@ impl AccountHistory {
 mod tests {
     use super::ACCOUNT_HISTORY_TABLES_TO_PRUNE;
     use crate::segments::{AccountHistory, PruneInput, PruneLimiter, Segment, SegmentOutput};
-    use alloy_primitives::{BlockNumber, B256};
+    use alloy_primitives::{Address, BlockNumber, B256, U256};
     use assert_matches::assert_matches;
-    use reth_db_api::{models::StorageSettings, tables, BlockNumberList};
-    use reth_provider::{DBProvider, DatabaseProviderFactory, PruneCheckpointReader};
+    use reth_db_api::{
+        models::{AccountBeforeTx, ShardedKey, StorageSettings},
+        tables, BlockNumberList,
+    };
+    use reth_primitives_traits::Account;
+    use reth_provider::{
+        DBProvider, DatabaseProviderFactory, PruneCheckpointReader, RocksDBProviderFactory,
+        StaticFileProviderFactory, StaticFileWriter,
+    };
     use reth_prune_types::{
         PruneCheckpoint, PruneInterruptReason, PruneMode, PruneProgress, PruneSegment,
     };
     use reth_stages::test_utils::{StorageKind, TestStageDB};
-    use reth_storage_api::StorageSettingsCache;
+    use reth_static_file_types::{StaticFileSegment, DEFAULT_BLOCKS_PER_STATIC_FILE};
+    use reth_storage_api::{ChangeSetReader, StorageSettingsCache};
     use reth_testing_utils::generators::{
         self, random_block_range, random_changeset_range, random_eoa_accounts, BlockRangeParams,
+        ChangeSet,
     };
     use std::{collections::BTreeMap, ops::AddAssign};
 
@@ -506,9 +536,6 @@ mod tests {
 
     #[test]
     fn prune_rocksdb_path() {
-        use reth_db_api::models::ShardedKey;
-        use reth_provider::{RocksDBProviderFactory, StaticFileProviderFactory};
-
         let db = TestStageDB::default();
         let mut rng = generators::rng();
 
@@ -606,14 +633,92 @@ mod tests {
         }
     }
 
+    /// A run deletes only the changeset jars below its previous checkpoint, which is committed.
+    /// Otherwise a dropped provider leaves the old checkpoint and the unpruned history shards
+    /// pointing at changesets that no longer exist.
+    #[test]
+    fn prune_rocksdb_deletes_jars_below_previous_checkpoint() {
+        let db = TestStageDB::default();
+        db.factory.set_storage_settings_cache(StorageSettings::v2());
+
+        // One change in the last block of the first jar and one in the second jar, so that the
+        // first jar is not the highest one.
+        let address = Address::random();
+        let first_jar_end = DEFAULT_BLOCKS_PER_STATIC_FILE - 1;
+        let change = AccountBeforeTx { address, info: None };
+        let static_file_provider = db.factory.static_file_provider();
+        {
+            let mut writer =
+                static_file_provider.latest_writer(StaticFileSegment::AccountChangeSets).unwrap();
+            for block in 0..first_jar_end {
+                writer.append_account_changeset(Vec::new(), block).unwrap();
+            }
+            writer.append_account_changeset(vec![change.clone()], first_jar_end).unwrap();
+            writer.append_account_changeset(vec![change.clone()], first_jar_end + 1).unwrap();
+            writer.commit().unwrap();
+        }
+
+        let rocksdb = db.factory.rocksdb_provider();
+        let mut batch = rocksdb.batch();
+        batch
+            .put::<tables::AccountsHistory>(
+                ShardedKey::new(address, u64::MAX),
+                &BlockNumberList::new_pre_sorted([first_jar_end, first_jar_end + 1]),
+            )
+            .unwrap();
+        batch.commit().unwrap();
+
+        let to_block = first_jar_end;
+        let prune_mode = PruneMode::Before(to_block);
+        let segment = AccountHistory::new(prune_mode);
+        let input = |checkpoint| PruneInput {
+            previous_checkpoint: Some(PruneCheckpoint {
+                block_number: Some(checkpoint),
+                tx_number: None,
+                prune_mode,
+            }),
+            to_block,
+            limiter: PruneLimiter::default(),
+        };
+        let shard_blocks = || {
+            let shards = rocksdb.account_history_shards(address).unwrap();
+            shards.iter().flat_map(|(_, blocks)| blocks.iter()).collect::<Vec<_>>()
+        };
+        let lowest_jar_end =
+            || static_file_provider.get_lowest_range_end(StaticFileSegment::AccountChangeSets);
+
+        let provider = db.factory.database_provider_rw().unwrap();
+        let result = segment.prune(&provider, input(first_jar_end - 1)).unwrap();
+        assert!(result.progress.is_finished());
+        drop(provider);
+
+        assert_eq!(lowest_jar_end(), Some(first_jar_end));
+        assert_eq!(static_file_provider.account_block_changeset(first_jar_end).unwrap(), [change]);
+        assert_eq!(shard_blocks(), [first_jar_end, first_jar_end + 1]);
+
+        let provider = db.factory.database_provider_rw().unwrap();
+        let result = segment.prune(&provider, input(first_jar_end - 1)).unwrap();
+        assert!(result.progress.is_finished());
+        provider.commit().expect("commit");
+
+        assert_eq!(lowest_jar_end(), Some(first_jar_end));
+        assert_eq!(shard_blocks(), [first_jar_end + 1]);
+
+        // The target stays at the new checkpoint, so this run has no range and only deletes.
+        let provider = db.factory.database_provider_rw().unwrap();
+        let result = segment.prune(&provider, input(first_jar_end)).unwrap();
+        assert!(result.progress.is_finished());
+        provider.commit().expect("commit");
+
+        assert_eq!(lowest_jar_end(), Some(first_jar_end + 1));
+        assert_eq!(shard_blocks(), [first_jar_end + 1]);
+    }
+
     /// Tests that when a limiter stops mid-block (with multiple changes for the same block),
     /// the checkpoint is set to `block_number - 1` to avoid dangling index entries.
     #[test]
+    #[allow(clippy::clone_on_copy)]
     fn prune_partial_progress_mid_block() {
-        use alloy_primitives::{Address, U256};
-        use reth_primitives_traits::Account;
-        use reth_testing_utils::generators::ChangeSet;
-
         let db = TestStageDB::default();
         let mut rng = generators::rng();
 
@@ -632,21 +737,21 @@ mod tests {
         let addr4 = Address::with_last_byte(4);
         let addr5 = Address::with_last_byte(5);
 
-        let account = Account { nonce: 1, balance: U256::from(100), bytecode_hash: None };
+        let account = Account { nonce: 1, balance: U256::from(100), ..Default::default() };
 
         // Build changesets: blocks 0-4 have 1 change each, block 5 has 4 changes, block 6 has 1
         let changesets: Vec<ChangeSet> = vec![
-            vec![(addr1, account, vec![])], // block 0
-            vec![(addr1, account, vec![])], // block 1
-            vec![(addr1, account, vec![])], // block 2
-            vec![(addr1, account, vec![])], // block 3
-            vec![(addr1, account, vec![])], // block 4
+            vec![(addr1, account.clone(), vec![])], // block 0
+            vec![(addr1, account.clone(), vec![])], // block 1
+            vec![(addr1, account.clone(), vec![])], // block 2
+            vec![(addr1, account.clone(), vec![])], // block 3
+            vec![(addr1, account.clone(), vec![])], // block 4
             // block 5: 4 different account changes (sorted by address for consistency)
             vec![
-                (addr1, account, vec![]),
-                (addr2, account, vec![]),
-                (addr3, account, vec![]),
-                (addr4, account, vec![]),
+                (addr1, account.clone(), vec![]),
+                (addr2, account.clone(), vec![]),
+                (addr3, account.clone(), vec![]),
+                (addr4, account.clone(), vec![]),
             ],
             vec![(addr5, account, vec![])], // block 6
         ];
@@ -761,5 +866,193 @@ mod tests {
         // All changesets should be pruned
         let final_changesets = db.table::<tables::AccountChangeSets>().unwrap();
         assert!(final_changesets.is_empty(), "All changesets up to block 10 should be pruned");
+    }
+
+    /// A block holding at least a whole run's budget of changesets must not stall the `RocksDB`
+    /// path: the walk deletes no changesets, so a checkpoint rewound below such a block would make
+    /// every later run reread it and never advance.
+    #[test]
+    fn dense_block_advances_rocksdb_checkpoint() {
+        let db = TestStageDB::default();
+        let mut rng = generators::rng();
+
+        let blocks = random_block_range(
+            &mut rng,
+            0..=20,
+            BlockRangeParams { parent: Some(B256::ZERO), tx_count: 0..1, ..Default::default() },
+        );
+        db.insert_blocks(blocks.iter(), StorageKind::Database(None)).expect("insert blocks");
+
+        let accounts = random_eoa_accounts(&mut rng, 2).into_iter().collect::<BTreeMap<_, _>>();
+        let (changesets, _) = random_changeset_range(
+            &mut rng,
+            blocks.iter(),
+            accounts.into_iter().map(|(addr, acc)| (addr, (acc, Vec::new()))),
+            0..0,
+            0..0,
+        );
+        // `random_changeset_range` emits exactly 2 account changesets per block (sender +
+        // recipient), so a budget of 2 makes every block "dense".
+        assert!(changesets.iter().all(|changeset| changeset.len() == 2));
+
+        db.insert_changesets_to_static_files(changesets.clone(), None)
+            .expect("insert changesets to static files");
+
+        // History index lives in RocksDB on the v2 path.
+        let mut account_blocks: BTreeMap<_, Vec<u64>> = BTreeMap::new();
+        for (block, changeset) in changesets.iter().enumerate() {
+            for (address, _, _) in changeset {
+                account_blocks.entry(*address).or_default().push(block as u64);
+            }
+        }
+        let rocksdb = db.factory.rocksdb_provider();
+        let mut batch = rocksdb.batch();
+        for (address, block_numbers) in &account_blocks {
+            let shard = BlockNumberList::new_pre_sorted(block_numbers.iter().copied());
+            batch
+                .put::<tables::AccountsHistory>(ShardedKey::new(*address, u64::MAX), &shard)
+                .unwrap();
+        }
+        batch.commit().unwrap();
+
+        db.factory.set_storage_settings_cache(StorageSettings::v2());
+
+        let to_block: BlockNumber = 15;
+        let prune_mode = PruneMode::Before(to_block);
+        let segment = AccountHistory::new(prune_mode);
+
+        // Start from a checkpoint in the middle so a rewind can't be masked by block 0.
+        let mut checkpoint = PruneCheckpoint { block_number: Some(4), tx_number: None, prune_mode };
+
+        let run_prune = |checkpoint: PruneCheckpoint, limit: usize| {
+            let input = PruneInput {
+                previous_checkpoint: Some(checkpoint),
+                to_block,
+                limiter: PruneLimiter::default().set_deleted_entries_limit(limit),
+            };
+
+            let provider = db.factory.database_provider_rw().unwrap();
+            provider.set_storage_settings_cache(StorageSettings::v2());
+            let result = segment.prune(&provider, input).unwrap();
+            segment
+                .save_checkpoint(
+                    &provider,
+                    result.checkpoint.unwrap().as_prune_checkpoint(prune_mode),
+                )
+                .unwrap();
+            provider.commit().expect("commit");
+
+            let checkpoint = db
+                .factory
+                .provider()
+                .unwrap()
+                .get_prune_checkpoint(PruneSegment::AccountHistory)
+                .unwrap()
+                .unwrap();
+            (result, checkpoint)
+        };
+
+        // The RocksDB path does not halve the limit, so a budget of 2 is exactly one dense block.
+        for _ in 0..3 {
+            let previous = checkpoint.block_number;
+            let (result, next) = run_prune(checkpoint, 2);
+            checkpoint = next;
+
+            assert!(
+                !result.progress.is_finished(),
+                "the range is longer than one run's budget allows"
+            );
+            assert!(
+                checkpoint.block_number > previous,
+                "checkpoint must advance past the dense block, got {:?} after {previous:?}",
+                checkpoint.block_number
+            );
+        }
+        assert_eq!(checkpoint.block_number, Some(7), "one dense block cleared per run");
+
+        // With enough budget the remainder of the range completes in one run.
+        let (result, checkpoint) = run_prune(checkpoint, 1000);
+        assert!(result.progress.is_finished());
+        assert_eq!(checkpoint.block_number, Some(to_block));
+    }
+
+    /// Same guarantee for `prune_static_files`, which shares the changeset walk. `Segment::prune`
+    /// cannot reach it while `storage_v2` short-circuits to the `RocksDB` path, so it is called
+    /// directly.
+    #[test]
+    fn dense_block_advances_static_file_checkpoint() {
+        let db = TestStageDB::default();
+        let mut rng = generators::rng();
+
+        let blocks = random_block_range(
+            &mut rng,
+            0..=20,
+            BlockRangeParams { parent: Some(B256::ZERO), tx_count: 0..1, ..Default::default() },
+        );
+        db.insert_blocks(blocks.iter(), StorageKind::Database(None)).expect("insert blocks");
+
+        let accounts = random_eoa_accounts(&mut rng, 2).into_iter().collect::<BTreeMap<_, _>>();
+        let (changesets, _) = random_changeset_range(
+            &mut rng,
+            blocks.iter(),
+            accounts.into_iter().map(|(addr, acc)| (addr, (acc, Vec::new()))),
+            0..0,
+            0..0,
+        );
+        assert!(changesets.iter().all(|changeset| changeset.len() == 2));
+
+        // Changesets in static files. `StaticFileAccountChangesetWalker` resolves entries through
+        // `ChangeSetReader`, which only reads static files when `storage_v2` is set, so the walk
+        // needs v2 settings even though v2 routes `prune()` to the RocksDB path.
+        db.insert_changesets_to_static_files(changesets, None)
+            .expect("insert changesets to static files");
+        db.factory.set_storage_settings_cache(StorageSettings::v2());
+        assert!(db.table::<tables::AccountChangeSets>().unwrap().is_empty());
+
+        let to_block: BlockNumber = 15;
+        let prune_mode = PruneMode::Before(to_block);
+        let segment = AccountHistory::new(prune_mode);
+
+        let mut checkpoint = PruneCheckpoint { block_number: Some(4), tx_number: None, prune_mode };
+
+        for _ in 0..3 {
+            let previous = checkpoint.block_number;
+            let input = PruneInput {
+                previous_checkpoint: Some(checkpoint),
+                to_block,
+                // Halved internally by ACCOUNT_HISTORY_TABLES_TO_PRUNE, so 4 == one dense block.
+                limiter: PruneLimiter::default()
+                    .set_deleted_entries_limit(2 * ACCOUNT_HISTORY_TABLES_TO_PRUNE),
+            };
+            let range = input.get_next_block_range().unwrap();
+            let range_end = *range.end();
+
+            let provider = db.factory.database_provider_rw().unwrap();
+            provider.set_storage_settings_cache(StorageSettings::v2());
+            let result = segment.prune_static_files(&provider, input, range, range_end).unwrap();
+            segment
+                .save_checkpoint(
+                    &provider,
+                    result.checkpoint.unwrap().as_prune_checkpoint(prune_mode),
+                )
+                .unwrap();
+            provider.commit().expect("commit");
+
+            checkpoint = db
+                .factory
+                .provider()
+                .unwrap()
+                .get_prune_checkpoint(PruneSegment::AccountHistory)
+                .unwrap()
+                .unwrap();
+
+            assert!(!result.progress.is_finished());
+            assert!(
+                checkpoint.block_number > previous,
+                "checkpoint must advance past the dense block, got {:?} after {previous:?}",
+                checkpoint.block_number
+            );
+        }
+        assert_eq!(checkpoint.block_number, Some(7), "one dense block cleared per run");
     }
 }

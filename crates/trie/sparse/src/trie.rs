@@ -1,13 +1,11 @@
 use crate::{
     ArenaParallelSparseTrie, LeafUpdate, SparseTrie as SparseTrieTrait, SparseTrieUpdates,
+    TrieNodeEpoch,
 };
-use alloc::{borrow::Cow, boxed::Box};
+use alloc::boxed::Box;
 use alloy_primitives::{map::B256Map, B256};
 use reth_execution_errors::{SparseTrieErrorKind, SparseTrieResult};
-use reth_trie_common::{
-    prefix_set::PrefixSetMut, BranchNodeMasks, Nibbles, ProofTrieNodeV2, RlpNode, TrieMask,
-    TrieNodeV2,
-};
+use reth_trie_common::{ProofTrieNode, ProofV2TargetParent};
 
 /// A sparse trie that is either in a "blind" state (no nodes are revealed, root node hash is
 /// unknown) or in a "revealed" state (root node has been revealed and the trie can be updated).
@@ -51,25 +49,21 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
         Self::Revealed(Box::default())
     }
 
-    /// Reveals the root node, converting a blind trie into a revealed one.
+    /// Reveals the root from a V2 calculator batch, converting a blind trie into a revealed one.
     ///
-    /// If the trie is blinded, its root node is replaced with `root`.
-    ///
-    /// The `masks` are used to determine how the node's children are stored.
-    /// The retention flags control whether trie updates and changed node base paths
-    /// should be tracked.
+    /// `nodes` must contain the root. An extension's branch child may be revealed later.
+    /// The root and its branch may be consumed; other proof nodes are left for revelation.
+    /// The retention flag controls whether trie updates should be tracked.
     ///
     /// # Returns
     ///
     /// A mutable reference to the underlying [`RevealableSparseTrie`](SparseTrieTrait).
     pub fn reveal_root(
         &mut self,
-        root: TrieNodeV2,
-        masks: Option<BranchNodeMasks>,
+        nodes: &mut [ProofTrieNode],
         retain_updates: bool,
-        retain_changed_paths: bool,
     ) -> SparseTrieResult<&mut T> {
-        // if `Blind`, we initialize the revealed trie with the given root node, using a
+        // If `Blind`, initialize the revealed trie from the root batch, using a
         // pre-allocated trie if available.
         if self.is_blind() {
             let mut revealed_trie = if let Self::Blind(Some(cleared_trie)) = core::mem::take(self) {
@@ -78,8 +72,7 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
                 Box::default()
             };
 
-            revealed_trie.set_root(root, masks, retain_updates)?;
-            revealed_trie.set_changed_paths(retain_changed_paths);
+            revealed_trie.set_root(nodes, retain_updates)?;
             *self = Self::Revealed(revealed_trie);
         }
 
@@ -92,17 +85,11 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     /// the trie from blind to revealed). Otherwise the trie must already be revealed.
     pub fn reveal_v2_proof_nodes(
         &mut self,
-        nodes: &mut [ProofTrieNodeV2],
+        nodes: &mut [ProofTrieNode],
         retain_updates: bool,
-        retain_changed_paths: bool,
     ) -> SparseTrieResult<()> {
-        let trie = if let Some(root_node) = nodes.iter().find(|n| n.path.is_empty()) {
-            self.reveal_root(
-                root_node.node.clone(),
-                root_node.masks,
-                retain_updates,
-                retain_changed_paths,
-            )?
+        let trie = if self.is_blind() && nodes.iter().any(|node| node.path.is_empty()) {
+            self.reveal_root(nodes, retain_updates)?
         } else {
             self.as_revealed_mut().ok_or(SparseTrieErrorKind::Blind)?
         };
@@ -168,16 +155,6 @@ impl<T: SparseTrieTrait> RevealableSparseTrie<T> {
         }
     }
 
-    /// Wipes the trie by removing all nodes and values,
-    /// and resetting the trie to only contain an empty root node.
-    ///
-    /// Note: This method will error if the trie is blinded.
-    pub fn wipe(&mut self) -> SparseTrieResult<()> {
-        let revealed = self.as_revealed_mut().ok_or(SparseTrieErrorKind::Blind)?;
-        revealed.wipe();
-        Ok(())
-    }
-
     /// Calculates the root hash of the trie.
     ///
     /// This will update any remaining dirty nodes before computing the root hash.
@@ -188,8 +165,8 @@ impl<T: SparseTrieTrait> RevealableSparseTrie<T> {
     ///
     /// - `Some(B256)` with the calculated root hash if the trie is revealed.
     /// - `None` if the trie is still blind.
-    pub fn root(&mut self) -> Option<B256> {
-        Some(self.as_revealed_mut()?.root())
+    pub fn root(&mut self, new_epoch: TrieNodeEpoch) -> Option<B256> {
+        Some(self.as_revealed_mut()?.root(new_epoch))
     }
 
     /// Returns true if the root node is cached and does not need any recomputation.
@@ -209,26 +186,12 @@ impl<T: SparseTrieTrait> RevealableSparseTrie<T> {
     ///  - The trie root hash (`B256`).
     ///  - A [`SparseTrieUpdates`] structure containing information about updated nodes.
     ///  - `None` if the trie is still blind.
-    pub fn root_with_updates(&mut self) -> Option<(B256, SparseTrieUpdates)> {
+    pub fn root_with_updates(
+        &mut self,
+        new_epoch: TrieNodeEpoch,
+    ) -> Option<(B256, SparseTrieUpdates)> {
         let revealed = self.as_revealed_mut()?;
-        Some((revealed.root(), revealed.take_updates()))
-    }
-
-    /// Configures a revealed or retained cleared trie to collect changed node base paths.
-    pub fn set_changed_paths(&mut self, retain_changed_paths: bool) {
-        match self {
-            Self::Revealed(trie) | Self::Blind(Some(trie)) => {
-                trie.set_changed_paths(retain_changed_paths);
-            }
-            Self::Blind(None) => {}
-        }
-    }
-
-    /// Takes changed node base paths from the revealed trie.
-    ///
-    /// Returns `None` if the trie is still blind.
-    pub fn take_changed_paths(&mut self) -> Option<PrefixSetMut> {
-        Some(self.as_revealed_mut()?.take_changed_paths())
+        Some((revealed.root(new_epoch), revealed.take_updates()))
     }
 
     /// Clears this trie, setting it to a blind state.
@@ -252,7 +215,7 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     /// Applies batch leaf updates to the sparse trie.
     ///
     /// For blind tries, all updates are kept in the map and proof targets are emitted
-    /// for every key (with `min_len = 0` since nothing is revealed).
+    /// for every key (with no known parent since nothing is revealed).
     ///
     /// For revealed tries, delegates to the inner implementation which will:
     /// - Apply updates where possible
@@ -261,13 +224,15 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     pub fn update_leaves(
         &mut self,
         updates: &mut B256Map<LeafUpdate>,
-        mut proof_required_fn: impl FnMut(B256, u8),
+        mut proof_required_fn: impl FnMut(B256, ProofV2TargetParent),
     ) -> SparseTrieResult<()> {
         match self {
             Self::Blind(_) => {
-                // Nothing is revealed - emit proof targets for all keys with min_len = 0
+                // Nothing is revealed - emit proof targets for all keys without a known parent.
                 for key in updates.keys() {
-                    proof_required_fn(*key, 0);
+                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    crate::arena::observe_blind_root_proof_target();
+                    proof_required_fn(*key, ProofV2TargetParent::NONE);
                 }
                 // All updates remain in the map for retry after proofs are fetched
                 Ok(())
@@ -277,253 +242,16 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     }
 }
 
-/// Enum representing sparse trie node type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SparseNodeType {
-    /// Empty trie node.
-    Empty,
-    /// A placeholder that stores only the hash for a node that has not been fully revealed.
-    Hash,
-    /// Sparse leaf node.
-    Leaf,
-    /// Sparse extension node.
-    Extension {
-        /// A flag indicating whether the extension node should be stored in the database.
-        store_in_db_trie: Option<bool>,
-    },
-    /// Sparse branch node.
-    Branch {
-        /// A flag indicating whether the branch node should be stored in the database.
-        store_in_db_trie: Option<bool>,
-    },
-}
-
-impl SparseNodeType {
-    /// Returns true if the node is a hash node.
-    pub const fn is_hash(&self) -> bool {
-        matches!(self, Self::Hash)
-    }
-
-    /// Returns true if the node is a branch node.
-    pub const fn is_branch(&self) -> bool {
-        matches!(self, Self::Branch { .. })
-    }
-
-    /// Returns true if the node should be stored in the database.
-    pub const fn store_in_db_trie(&self) -> Option<bool> {
-        match *self {
-            Self::Extension { store_in_db_trie } | Self::Branch { store_in_db_trie } => {
-                store_in_db_trie
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Enum representing trie nodes in sparse trie.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SparseNode {
-    /// Empty trie node.
-    Empty,
-    /// Sparse leaf node with remaining key suffix.
-    Leaf {
-        /// Remaining key suffix for the leaf node.
-        key: Nibbles,
-        /// Tracker for the node's state, e.g. cached `RlpNode` tracking.
-        state: SparseNodeState,
-    },
-    /// Sparse extension node with key.
-    Extension {
-        /// The key slice stored by this extension node.
-        key: Nibbles,
-        /// Tracker for the node's state, e.g. cached `RlpNode` tracking.
-        state: SparseNodeState,
-    },
-    /// Sparse branch node with state mask.
-    Branch {
-        /// The bitmask representing children present in the branch node.
-        state_mask: TrieMask,
-        /// Tracker for the node's state, e.g. cached `RlpNode` tracking.
-        state: SparseNodeState,
-        /// The mask of the children that are blinded.
-        blinded_mask: TrieMask,
-        /// The hashes of the children that are blinded.
-        blinded_hashes: Box<[B256; 16]>,
-    },
-}
-
-impl SparseNode {
-    /// Create new [`SparseNode::Branch`] from state mask and blinded nodes.
-    #[cfg(test)]
-    pub fn new_branch(state_mask: TrieMask, blinded_children: &[(u8, B256)]) -> Self {
-        let mut blinded_mask = TrieMask::default();
-        let mut blinded_hashes = Box::new([B256::ZERO; 16]);
-
-        for (nibble, hash) in blinded_children {
-            blinded_mask.set_bit(*nibble);
-            blinded_hashes[*nibble as usize] = *hash;
-        }
-        Self::Branch { state_mask, state: SparseNodeState::Dirty, blinded_mask, blinded_hashes }
-    }
-
-    /// Create new [`SparseNode::Branch`] with two bits set.
-    pub fn new_split_branch(bit_a: u8, bit_b: u8) -> Self {
-        let state_mask = TrieMask::new(
-            // set bits for both children
-            (1u16 << bit_a) | (1u16 << bit_b),
-        );
-        Self::Branch {
-            state_mask,
-            state: SparseNodeState::Dirty,
-            blinded_mask: TrieMask::default(),
-            blinded_hashes: Box::new([B256::ZERO; 16]),
-        }
-    }
-
-    /// Create new [`SparseNode::Extension`] from the key slice.
-    pub const fn new_ext(key: Nibbles) -> Self {
-        Self::Extension { key, state: SparseNodeState::Dirty }
-    }
-
-    /// Create new [`SparseNode::Leaf`] from leaf key and value.
-    pub const fn new_leaf(key: Nibbles) -> Self {
-        Self::Leaf { key, state: SparseNodeState::Dirty }
-    }
-
-    /// Returns the cached [`RlpNode`] of the node, if it's available.
-    pub fn cached_rlp_node(&self) -> Option<Cow<'_, RlpNode>> {
-        match &self {
-            Self::Empty => None,
-            Self::Leaf { state, .. } |
-            Self::Extension { state, .. } |
-            Self::Branch { state, .. } => state.cached_rlp_node().map(Cow::Borrowed),
-        }
-    }
-
-    /// Returns the cached hash of the node, if it's available.
-    pub fn cached_hash(&self) -> Option<B256> {
-        match &self {
-            Self::Empty => None,
-            Self::Leaf { state, .. } |
-            Self::Extension { state, .. } |
-            Self::Branch { state, .. } => state.cached_hash(),
-        }
-    }
-
-    /// Sets the hash of the node for testing purposes.
-    ///
-    /// For [`SparseNode::Empty`] nodes, this method panics.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_state(&mut self, new_state: SparseNodeState) {
-        match self {
-            Self::Empty => {
-                panic!("Cannot set hash for Empty or Hash nodes")
-            }
-            Self::Leaf { state, .. } |
-            Self::Extension { state, .. } |
-            Self::Branch { state, .. } => {
-                *state = new_state;
-            }
-        }
-    }
-
-    /// Sets the state of the node and returns a new node with the same state.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn with_state(mut self, state: SparseNodeState) -> Self {
-        self.set_state(state);
-        self
-    }
-
-    /// Returns the memory size of this node in bytes.
-    pub const fn memory_size(&self) -> usize {
-        match self {
-            Self::Empty => core::mem::size_of::<Self>(),
-            Self::Branch { .. } => {
-                core::mem::size_of::<Self>() + core::mem::size_of::<[B256; 16]>()
-            }
-            Self::Leaf { key, .. } | Self::Extension { key, .. } => {
-                core::mem::size_of::<Self>() + key.len()
-            }
-        }
-    }
-}
-
-/// Tracks the current state of a node in the trie, specifically regarding whether it's been updated
-/// or not.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SparseNodeState {
-    /// The node has been updated and its new `RlpNode` has not yet been calculated.
-    ///
-    /// If a node is dirty and has children (branches or extensions) then at least once child must
-    /// also be dirty.
-    Dirty,
-    /// The node has a cached `RlpNode`, either from being revealed or computed after an update.
-    Cached {
-        /// The RLP node which is used to represent this node in its parent. Usually this is the
-        /// RLP encoding of the node's hash, except for when the node RLP encodes to <32
-        /// bytes.
-        rlp_node: RlpNode,
-        /// Flag indicating if this node is cached in the database.
-        ///
-        /// NOTE for extension nodes this actually indicates the node's child branch is in the
-        /// database, not the extension itself.
-        store_in_db_trie: Option<bool>,
-    },
-}
-
-impl SparseNodeState {
-    /// Returns the cached [`RlpNode`] of the node, if it's available.
-    pub const fn cached_rlp_node(&self) -> Option<&RlpNode> {
-        match self {
-            Self::Cached { rlp_node, .. } => Some(rlp_node),
-            Self::Dirty => None,
-        }
-    }
-
-    /// Returns the cached hash of the node, if it's available.
-    pub fn cached_hash(&self) -> Option<B256> {
-        self.cached_rlp_node().and_then(|n| n.as_hash())
-    }
-
-    /// Returns whether or not this node is stored in the db, or None if it's not known.
-    pub const fn store_in_db_trie(&self) -> Option<bool> {
-        match self {
-            Self::Cached { store_in_db_trie, .. } => *store_in_db_trie,
-            Self::Dirty => None,
-        }
-    }
-}
-
-/// RLP node stack item.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct RlpNodeStackItem {
-    /// Path to the node.
-    pub path: Nibbles,
-    /// RLP node.
-    pub rlp_node: RlpNode,
-    /// Type of the node.
-    pub node_type: SparseNodeType,
-}
-
 impl SparseTrieUpdates {
-    /// Create new wiped sparse trie updates.
-    pub fn wiped() -> Self {
-        Self { wiped: true, ..Default::default() }
-    }
-
     /// Clears the updates, but keeps the backing data structures allocated.
-    ///
-    /// Sets `wiped` to `false`.
     pub fn clear(&mut self) {
         self.updated_nodes.clear();
         self.removed_nodes.clear();
-        self.wiped = false;
     }
 
     /// Extends the updates with another set of updates.
     pub fn extend(&mut self, other: Self) {
         self.updated_nodes.extend(other.updated_nodes);
         self.removed_nodes.extend(other.removed_nodes);
-        self.wiped |= other.wiped;
     }
 }

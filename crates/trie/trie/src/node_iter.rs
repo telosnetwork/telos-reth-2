@@ -80,7 +80,7 @@ pub struct TrieNodeIter<C, H: HashedCursor, K> {
 
 impl<C, H: HashedCursor, K> TrieNodeIter<C, H, K>
 where
-    H::Value: Copy,
+    H::Value: Clone,
     K: AsRef<AddedRemovedKeys>,
 {
     /// Creates a new [`TrieNodeIter`] for the state trie.
@@ -114,6 +114,8 @@ where
     /// This is used to resume iteration from the last checkpoint.
     pub const fn with_last_hashed_key(mut self, previous_hashed_key: B256) -> Self {
         self.previous_hashed_key = Some(previous_hashed_key);
+        // Pending leaves may sort before the restored walker's skippable branch.
+        self.should_check_walker_key = true;
         self
     }
 
@@ -123,14 +125,13 @@ where
     ///
     /// If `metrics` feature is enabled, it also updates the metrics.
     fn seek_hashed_entry(&mut self, key: B256) -> Result<Option<(B256, H::Value)>, DatabaseError> {
-        if let Some((last_key, last_value)) = self.last_next_result &&
-            last_key == key
+        if let Some((last_key, _)) = self.last_next_result.as_ref() &&
+            *last_key == key
         {
             trace!(target: "trie::node_iter", seek_key = ?key, "reusing result from last next() call instead of seeking");
-            self.last_next_result = None; // Consume the cached value
-
-            let result = Some((last_key, last_value));
-            self.last_seeked_hashed_entry = Some(SeekedHashedEntry { seeked_key: key, result });
+            let result = self.last_next_result.take();
+            self.last_seeked_hashed_entry =
+                Some(SeekedHashedEntry { seeked_key: key, result: result.clone() });
 
             return Ok(result);
         }
@@ -139,7 +140,7 @@ where
             .last_seeked_hashed_entry
             .as_ref()
             .filter(|entry| entry.seeked_key == key)
-            .map(|entry| entry.result)
+            .map(|entry| entry.result.clone())
         {
             #[cfg(feature = "metrics")]
             self.metrics.inc_leaf_nodes_same_seeked();
@@ -148,7 +149,8 @@ where
 
         trace!(target: "trie::node_iter", ?key, "performing hashed cursor seek");
         let result = self.hashed_cursor.seek(key)?;
-        self.last_seeked_hashed_entry = Some(SeekedHashedEntry { seeked_key: key, result });
+        self.last_seeked_hashed_entry =
+            Some(SeekedHashedEntry { seeked_key: key, result: result.clone() });
 
         #[cfg(feature = "metrics")]
         {
@@ -163,7 +165,7 @@ where
     fn next_hashed_entry(&mut self) -> Result<Option<(B256, H::Value)>, DatabaseError> {
         let next = self.hashed_cursor.next()?;
 
-        self.last_next_result = next;
+        self.last_next_result = next.clone();
 
         #[cfg(feature = "metrics")]
         {
@@ -177,7 +179,7 @@ impl<C, H, K> TrieNodeIter<C, H, K>
 where
     C: TrieCursor,
     H: HashedCursor,
-    H::Value: Copy,
+    H::Value: Clone,
     K: AsRef<AddedRemovedKeys>,
 {
     /// Return the next trie node to be added to the hash builder.
@@ -277,12 +279,10 @@ where
                     // `can_skip_node` is already set when the hash flag is set, so we don't need
                     // to check for the hash flag explicitly.
                     //
-                    // It is possible that the branch node at the key `seek_key` is not stored in
-                    // the database, so the walker will advance to the branch node after it. Because
-                    // of this, we need to check that the current walker key has a prefix of the key
-                    // that we seeked to.
+                    // A deeper stored key may leave unvisited hashed entries between the seek
+                    // prefix and the walker, so only skip the seek at the exact prefix.
                     if can_skip_node &&
-                        self.walker.key().is_some_and(|key| key.starts_with(&seek_prefix)) &&
+                        self.walker.key().is_some_and(|key| key == &seek_prefix) &&
                         self.walker.children_are_in_trie()
                     {
                         trace!(
@@ -307,21 +307,26 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{TrieElement, TrieNodeIter};
+    use super::*;
     use crate::{
         hashed_cursor::{
-            mock::MockHashedCursorFactory, noop::NoopHashedCursor, HashedCursorFactory,
-            HashedPostStateCursor,
+            mock::MockHashedCursorFactory,
+            noop::{NoopHashedCursor, NoopHashedCursorFactory},
+            HashedCursorFactory, HashedPostStateCursor, HashedPostStateCursorFactory,
         },
         mock::{KeyVisit, KeyVisitType},
         trie_cursor::{
-            mock::MockTrieCursorFactory, noop::NoopAccountTrieCursor, TrieCursorFactory,
+            mock::MockTrieCursorFactory,
+            noop::{NoopAccountTrieCursor, NoopTrieCursorFactory},
+            InMemoryTrieCursorFactory, TrieCursorFactory,
         },
         walker::TrieWalker,
+        StateRoot, StateRootProgress,
     };
     use alloy_primitives::{
         b256,
         map::{B256Map, HashMap},
+        B256, U256,
     };
     use alloy_trie::{
         BranchNodeCompact, HashBuilder, Nibbles, TrieAccount, TrieMask, EMPTY_ROOT_HASH,
@@ -329,8 +334,8 @@ mod tests {
     use itertools::Itertools;
     use reth_primitives_traits::Account;
     use reth_trie_common::{
-        prefix_set::PrefixSetMut, updates::TrieUpdates, BranchNode, HashedPostState, LeafNode,
-        RlpNode,
+        prefix_set::PrefixSetMut, updates::TrieUpdates, BranchNode, HashedPostState, HashedStorage,
+        LeafNode, RlpNode,
     };
     use std::collections::BTreeMap;
 
@@ -343,7 +348,8 @@ mod tests {
 
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.extend_keys(state.clone().into_iter().map(|(nibbles, _)| nibbles));
-        let walker = TrieWalker::<_>::state_trie(NoopAccountTrieCursor, prefix_set.freeze());
+        let walker =
+            TrieWalker::<_>::state_trie(NoopAccountTrieCursor, prefix_set.freeze()).unwrap();
 
         let hashed_post_state = HashedPostState::default()
             .with_accounts(state.into_iter().map(|(nibbles, account)| {
@@ -380,16 +386,81 @@ mod tests {
         trie_updates.account_nodes
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    fn inserted_leaf_before_deeper_stored_branch_is_included() {
+        fn slot(prefix: &[u8]) -> B256 {
+            let mut bytes = [0; 32];
+            bytes[..prefix.len()].copy_from_slice(prefix);
+            B256::from(bytes)
+        }
+
+        let address = B256::repeat_byte(0xaa);
+        let account = || Account { nonce: 1, ..Default::default() };
+        let old_slots = [
+            slot(&[0x00]),
+            slot(&[0x0f, 0x00]),
+            slot(&[0x0f, 0x10]),
+            slot(&[0x10, 0xa0, 0x00]),
+            slot(&[0x10, 0xa0, 0x01]),
+            slot(&[0x10, 0xa0, 0x10]),
+            slot(&[0x10, 0xa1]),
+        ];
+        let inserted = slot(&[0x10, 0x00]);
+        let old_state =
+            HashedPostState::default().with_accounts([(address, Some(account()))]).with_storages([
+                (address, HashedStorage::from_iter(old_slots.map(|slot| (slot, U256::from(1))))),
+            ]);
+        let old_sorted = old_state.clone().into_sorted();
+        let (old_root, old_updates) = StateRoot::new(
+            NoopTrieCursorFactory::default(),
+            HashedPostStateCursorFactory::new(NoopHashedCursorFactory::default(), &old_sorted),
+        )
+        .with_prefix_sets(old_state.construct_prefix_sets().freeze())
+        .root_with_updates()
+        .unwrap();
+
+        let new_state = HashedPostState::default()
+            .with_accounts([(address, Some(account()))])
+            .with_storages([(
+                address,
+                HashedStorage::from_iter(
+                    old_slots.into_iter().chain([inserted]).map(|slot| (slot, U256::from(1))),
+                ),
+            )]);
+        let delta = HashedPostState::default()
+            .with_accounts([(address, Some(account()))])
+            .with_storages([(address, HashedStorage::from_iter([(inserted, U256::from(1))]))]);
+        let new_sorted = new_state.clone().into_sorted();
+        let rebuilt_root = StateRoot::new(
+            NoopTrieCursorFactory::default(),
+            HashedPostStateCursorFactory::new(NoopHashedCursorFactory::default(), &new_sorted),
+        )
+        .with_prefix_sets(new_state.construct_prefix_sets().freeze())
+        .root()
+        .unwrap();
+        let old_trie = old_updates.into_sorted();
+        let incremental_root = StateRoot::new(
+            InMemoryTrieCursorFactory::new(NoopTrieCursorFactory::default(), &old_trie),
+            HashedPostStateCursorFactory::new(NoopHashedCursorFactory::default(), &new_sorted),
+        )
+        .with_prefix_sets(delta.construct_prefix_sets().freeze())
+        .root()
+        .unwrap();
+
+        assert_ne!(old_root, rebuilt_root);
+        assert_eq!(incremental_root, rebuilt_root);
+    }
+
+    #[reth_concurrency::test]
     fn test_trie_node_iter() {
+        reth_tracing::init_test_tracing();
+
         fn empty_leaf_rlp_for_key(key: Nibbles) -> RlpNode {
             RlpNode::from_rlp(&alloy_rlp::encode(LeafNode::new(
                 key,
                 alloy_rlp::encode(TrieAccount::default()),
             )))
         }
-
-        reth_tracing::init_test_tracing();
 
         // Extension (Key = 0x0000000000000000000000000000000000000000000000000000000000000)
         // └── Branch (`branch_node_0`)
@@ -402,19 +473,18 @@ mod tests {
         //     │      │      └── 1 -> Leaf (`account_4`)
         //     │      └── 1 -> Leaf (`account_5`, Key = 0x0)
 
-        let account_1 = b256!("0x0000000000000000000000000000000000000000000000000000000000000000");
-        let account_2 = b256!("0x0000000000000000000000000000000000000000000000000000000000000010");
+        let account_1 = B256::ZERO;
+        let account_2 = B256::with_last_byte(0x10);
         let account_3 = b256!("0x0000000000000000000000000000000000000000000000000000000000000100");
         let account_4 = b256!("0x0000000000000000000000000000000000000000000000000000000000000101");
         let account_5 = b256!("0x0000000000000000000000000000000000000000000000000000000000000110");
-        let empty_account = Account::default();
 
         let hash_builder_branch_nodes = get_hash_builder_branch_nodes(vec![
-            (Nibbles::unpack(account_1), empty_account),
-            (Nibbles::unpack(account_2), empty_account),
-            (Nibbles::unpack(account_3), empty_account),
-            (Nibbles::unpack(account_4), empty_account),
-            (Nibbles::unpack(account_5), empty_account),
+            (Nibbles::unpack(account_1), Account::default()),
+            (Nibbles::unpack(account_2), Account::default()),
+            (Nibbles::unpack(account_3), Account::default()),
+            (Nibbles::unpack(account_4), Account::default()),
+            (Nibbles::unpack(account_5), Account::default()),
         ]);
 
         let branch_node_1_rlp = RlpNode::from_rlp(&alloy_rlp::encode(BranchNode::new(
@@ -475,15 +545,16 @@ mod tests {
         let walker = TrieWalker::<_>::state_trie(
             trie_cursor_factory.account_trie_cursor().unwrap(),
             prefix_set,
-        );
+        )
+        .unwrap();
 
         let hashed_cursor_factory = MockHashedCursorFactory::new(
             BTreeMap::from([
-                (account_1, empty_account),
-                (account_2, empty_account),
-                (account_3, empty_account),
-                (account_4, empty_account),
-                (account_5, empty_account),
+                (account_1, Account::default()),
+                (account_2, Account::default()),
+                (account_3, Account::default()),
+                (account_4, Account::default()),
+                (account_5, Account::default()),
             ]),
             B256Map::default(),
         );
@@ -536,5 +607,61 @@ mod tests {
                 KeyVisit { visit_type: KeyVisitType::Next, visited_key: None },
             ],
         );
+    }
+
+    #[reth_concurrency::test]
+    fn resumed_root_emits_pending_leaf_before_cached_branch() {
+        let first = B256::ZERO;
+        let inserted = b256!("0001000000000000000000000000000000000000000000000000000000000000");
+        let branch_first =
+            b256!("0f00000000000000000000000000000000000000000000000000000000000000");
+        let branch_second =
+            b256!("0f10000000000000000000000000000000000000000000000000000000000000");
+        let old_keys = [first, branch_first, branch_second];
+        let live_keys = [first, inserted, branch_first, branch_second];
+        let factories = |stored, keys: &[B256]| {
+            (
+                MockTrieCursorFactory::new(
+                    stored,
+                    keys.iter().map(|key| (*key, BTreeMap::new())).collect(),
+                ),
+                MockHashedCursorFactory::new(
+                    keys.iter()
+                        .map(|key| (*key, Account { nonce: 1, ..Default::default() }))
+                        .collect(),
+                    keys.iter().map(|key| (*key, BTreeMap::new())).collect(),
+                ),
+            )
+        };
+
+        let (trie, hashed) = factories(BTreeMap::new(), &old_keys);
+        let (_, updates) = StateRoot::new(trie, hashed).root_with_updates().unwrap();
+        let stored = updates.account_nodes.into_iter().collect::<BTreeMap<_, _>>();
+        let (trie, hashed) = factories(BTreeMap::new(), &live_keys);
+        let expected = StateRoot::new(trie, hashed).root().unwrap();
+        let (trie, hashed) = factories(stored.clone(), &live_keys);
+        assert_eq!(StateRoot::new(trie, hashed).root().unwrap(), expected);
+
+        let (trie, hashed) = factories(stored.clone(), &live_keys);
+        let StateRootProgress::Progress(checkpoint, _, _) =
+            StateRoot::new(trie, hashed).with_threshold(1).root_with_progress().unwrap()
+        else {
+            panic!("expected a checkpoint after the first leaf")
+        };
+        assert_eq!(checkpoint.account_root_state.last_hashed_key, first);
+        assert_eq!(checkpoint.account_root_state.walker_stack.len(), 2);
+        assert!(checkpoint.account_root_state.walker_stack[1].hash_flag());
+
+        // The restored walker can skip [0, f], but the leaf at [0, 0, 0, 1] comes first.
+        let (trie, hashed) = factories(stored, &live_keys);
+        let StateRootProgress::Complete(root, _, _) = StateRoot::new(trie, hashed)
+            .with_intermediate_state(Some(*checkpoint))
+            .with_no_threshold()
+            .root_with_progress()
+            .unwrap()
+        else {
+            panic!("expected the resumed root to finish")
+        };
+        assert_eq!(root, expected);
     }
 }

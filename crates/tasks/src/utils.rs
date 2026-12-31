@@ -1,5 +1,9 @@
 //! Task utility functions.
 
+use reth_concurrency::sync::thread;
+
+#[doc(hidden)]
+pub use reth_concurrency::sync::Once;
 pub use thread_priority::{self, *};
 
 /// Runs the given closure exactly once per call site.
@@ -10,7 +14,7 @@ pub use thread_priority::{self, *};
 #[macro_export]
 macro_rules! once {
     ($e:expr) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
+        static ONCE: $crate::utils::Once = $crate::utils::Once::new();
         ONCE.call_once($e);
     }};
 }
@@ -21,7 +25,7 @@ macro_rules! once {
 /// falls back to a moderate bump via [`ThreadPriority::Crossplatform`] (~5 nice points
 /// on unix). Failures are logged at `debug` level.
 pub fn increase_thread_priority() {
-    let thread_name = std::thread::current().name().unwrap_or("unnamed").to_string();
+    let thread_name = thread::current().name().unwrap_or("unnamed").to_string();
     if let Err(err) = ThreadPriority::Max.set_for_current() {
         tracing::debug!(%thread_name, ?err, "failed to set max thread priority, trying moderate bump; grant CAP_SYS_NICE to the process to enable this");
         // Crossplatform value 62/99 ≈ nice -5 on unix.
@@ -34,9 +38,9 @@ pub fn increase_thread_priority() {
     }
 }
 
-/// Deprioritizes known background threads spawned by third-party libraries (`OpenTelemetry`,
-/// `tracing-appender`, `reqwest`) by scanning `/proc/<pid>/task/` for matching thread names and
-/// setting `SCHED_IDLE` scheduling policy + maximum niceness on them.
+/// Deprioritizes known background threads spawned by third-party libraries (`tracing-appender`,
+/// `reqwest`) by scanning `/proc/<pid>/task/` for matching thread names and setting `SCHED_IDLE`
+/// scheduling policy on them.
 ///
 /// This is a hack: these threads are spawned by libraries that do not expose a way to hook into
 /// thread initialization or expose the TIDs, so we have to discover them after the fact by
@@ -52,9 +56,11 @@ pub fn deprioritize_background_threads() {
 }
 
 /// Thread name prefixes to deprioritize.
+///
+/// Do not re-add the OTLP span exporter (`OpenTelemetry.T`) to avoid CPU spinning.
+/// See <https://github.com/paradigmxyz/reth/pull/27370>.
 #[cfg(target_os = "linux")]
-const DEPRIORITIZE_THREAD_PREFIXES: &[&str] =
-    &["OpenTelemetry.T", "tracing-appende", "reqwest-interna"];
+const DEPRIORITIZE_THREAD_PREFIXES: &[&str] = &["tracing-appende", "reqwest-interna"];
 
 #[cfg(target_os = "linux")]
 fn _deprioritize_background_threads() {

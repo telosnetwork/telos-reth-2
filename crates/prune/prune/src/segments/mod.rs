@@ -15,7 +15,7 @@ use reth_stages_types::StageId;
 use reth_static_file_types::StaticFileSegment;
 pub use set::SegmentSet;
 use std::{fmt::Debug, ops::RangeInclusive};
-use tracing::error;
+use tracing::{debug, error};
 pub use user::{
     AccountHistory, Bodies, Receipts as UserReceipts, ReceiptsByLogs, SenderRecovery,
     StorageHistory, TransactionLookup,
@@ -26,7 +26,7 @@ pub use user::{
 /// This is a generic helper function used by both receipts and bodies pruning
 /// when data is stored in static files.
 ///
-/// The checkpoint block number is set to the highest block in the actually deleted files,
+/// The checkpoint advances to the highest block in the actually deleted files,
 /// not `input.to_block`, since `to_block` might refer to a block in the middle of an
 /// undeleted file.
 pub(crate) fn prune_static_files<Provider>(
@@ -54,7 +54,7 @@ where
 
     let pruned = tx_ranges.clone().map(|range| range.len()).sum::<u64>() as usize;
 
-    // The highest block number in the deleted files is the actual checkpoint.
+    // Deleting disconnected jars below a restored suffix must preserve prior pruning progress.
     let checkpoint_block = deleted_headers
         .iter()
         .filter_map(|header| header.block_range())
@@ -65,8 +65,12 @@ where
         progress: PruneProgress::Finished,
         pruned,
         checkpoint: Some(SegmentOutputCheckpoint {
-            block_number: checkpoint_block,
-            tx_number: tx_ranges.map(|range| range.end()).max(),
+            block_number: checkpoint_block
+                .max(input.previous_checkpoint.and_then(|cp| cp.block_number)),
+            tx_number: tx_ranges
+                .map(|range| range.end())
+                .max()
+                .max(input.previous_checkpoint.and_then(|cp| cp.tx_number)),
         }),
     })
 }
@@ -145,8 +149,7 @@ pub trait Segment<Provider>: Debug + Send + Sync {
 }
 
 /// Segment pruning input, see [`Segment::prune`].
-#[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, Clone)]
 pub struct PruneInput {
     pub(crate) previous_checkpoint: Option<PruneCheckpoint>,
     /// Target block up to which the pruning needs to be done, inclusive.
@@ -170,12 +173,17 @@ impl PruneInput {
     ) -> ProviderResult<Option<RangeInclusive<TxNumber>>> {
         let from_tx_number = self.previous_checkpoint
             // Checkpoint exists, prune from the next transaction after the highest pruned one
-            .and_then(|checkpoint| match checkpoint.tx_number {
-                Some(tx_number) => Some(tx_number + 1),
-                _ => {
+            .and_then(|checkpoint| match (checkpoint.tx_number, checkpoint.block_number) {
+                (Some(tx_number), _) => Some(tx_number + 1),
+                // Pruned through a block without pruning any transactions, e.g. a snap sync pivot.
+                (None, Some(_)) => {
+                    debug!(target: "pruner", ?checkpoint, "Prune checkpoint has no transaction number, starting from transaction 0");
+                    None
+                }
+                (None, None) => {
                     error!(target: "pruner", ?checkpoint, "Expected transaction number in prune checkpoint, found None");
                     None
-                },
+                }
             })
             // No checkpoint exists, prune from genesis
             .unwrap_or_default();

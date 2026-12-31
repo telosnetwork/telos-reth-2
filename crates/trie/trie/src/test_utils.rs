@@ -63,7 +63,7 @@ use crate::{
 use alloy_primitives::map::HashSet;
 use reth_trie_common::{
     prefix_set::PrefixSetMut, updates::StorageTrieUpdates, BranchNodeCompact,
-    HashedPostStateSorted, HashedStorage, Nibbles, ProofTrieNodeV2, ProofV2Target,
+    HashedPostStateSorted, HashedStorage, Nibbles, ProofTrieNode, ProofV2Target,
 };
 use std::{collections::BTreeMap, iter::once};
 
@@ -119,8 +119,7 @@ impl TrieTestHarness {
             prefix_set.insert(Nibbles::unpack(hashed_slot));
         }
 
-        let hashed_storage =
-            HashedStorage::from_iter(false, changeset.iter().map(|(&k, &v)| (k, v)));
+        let hashed_storage = HashedStorage::from_iter(changeset.iter().map(|(&k, &v)| (k, v)));
         let overlay = HashedPostStateSorted::new(
             Vec::new(),
             once((self.hashed_address(), hashed_storage.into_sorted())).collect(),
@@ -146,7 +145,7 @@ impl TrieTestHarness {
     /// rebuilds the harness from scratch with the resulting storage.
     pub fn apply_changeset(&mut self, changeset: BTreeMap<B256, U256>) {
         for (k, v) in changeset {
-            if v == U256::ZERO {
+            if v.is_zero() {
                 self.storage.remove(&k);
             } else {
                 self.storage.insert(k, v);
@@ -227,8 +226,15 @@ impl TrieTestHarness {
         self.hashed_cursor_factory.clone()
     }
 
-    /// Obtains the root node of the storage trie via [`StorageProofCalculator`].
-    pub fn root_node(&self) -> ProofTrieNodeV2 {
+    /// Obtains only the root node of the storage trie via [`StorageProofCalculator`].
+    pub fn root_node(&self) -> ProofTrieNode {
+        self.root_nodes().pop().expect("root_nodes should contain the root")
+    }
+
+    /// Obtains the root and, for an extension root, its separate child branch with masks.
+    ///
+    /// Nodes are ordered children before parents, with the root last, including for an empty trie.
+    pub fn root_nodes(&self) -> Vec<ProofTrieNode> {
         let trie_cursor = self
             .trie_cursor_factory
             .storage_trie_cursor(self.hashed_address())
@@ -240,15 +246,15 @@ impl TrieTestHarness {
 
         let mut proof_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
         proof_calculator
-            .storage_root_node(self.hashed_address())
-            .expect("storage_root_node should succeed")
+            .storage_root_nodes(self.hashed_address())
+            .expect("storage_root_nodes should succeed")
     }
 
     /// Generates storage proofs for the given targets using [`StorageProofCalculator`].
     ///
     /// Also computes and returns the root hash (if the proof contains a root node) by reusing
     /// the calculator after the proof call.
-    pub fn proof_v2(&self, targets: &mut [ProofV2Target]) -> (Vec<ProofTrieNodeV2>, Option<B256>) {
+    pub fn proof_v2(&self, targets: &mut [ProofV2Target]) -> (Vec<ProofTrieNode>, Option<B256>) {
         let trie_cursor = self
             .trie_cursor_factory
             .storage_trie_cursor(self.hashed_address())
@@ -272,12 +278,7 @@ impl TrieTestHarness {
     ///
     /// A storage node is redundant if it exists in the starting set with the same value.
     /// A removed node is redundant if it was already absent from the starting set.
-    /// The `is_deleted` flag is cleared if it matches the starting value.
     pub fn minimize_trie_updates(&self, updates: &mut StorageTrieUpdates) {
-        if updates.is_deleted == self.storage_trie_updates.is_deleted {
-            updates.is_deleted = false;
-        }
-
         // StorageTrieUpdates::finalize can leave the same path in both storage_nodes
         // and removed_nodes. Per into_sorted, updated nodes take precedence over
         // removed ones. Record which paths had an update before minimization so we

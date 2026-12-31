@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-readme = "README.md"
 
 [lints]
 workspace = true
@@ -44,23 +43,27 @@ reth-prune.workspace = true
 reth-rpc.workspace = true
 reth-rpc-api.workspace = true
 reth-rpc-builder.workspace = true
+reth-rpc-convert.workspace = true
 reth-rpc-engine-api.workspace = true
+reth-rpc-eth-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-layer.workspace = true
 reth-stages.workspace = true
 reth-static-file.workspace = true
+reth-storage-overlay = { workspace = true, features = ["rayon"] }
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-tokio-util.workspace = true
 reth-tracing = { workspace = true, features = ["std"] }
 reth-transaction-pool.workspace = true
-reth-trie-db = { workspace = true, features = ["metrics"] }
 reth-basic-payload-builder.workspace = true
 reth-node-ethstats.workspace = true
 
 ## ethereum
 alloy-consensus.workspace = true
+alloy-network.workspace = true
 alloy-primitives.workspace = true
-alloy-provider.workspace = true
+alloy-rpc-client = { workspace = true, features = ["reqwest"] }
 alloy-rpc-types = { workspace = true, features = ["engine"] }
 alloy-eips = { workspace = true, features = ["kzg"] }
 alloy-rpc-types-engine.workspace = true
@@ -79,8 +82,8 @@ eyre.workspace = true
 parking_lot.workspace = true
 jsonrpsee.workspace = true
 fdlimit.workspace = true
-rayon.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
 
 # tracing
 tracing.workspace = true
@@ -99,6 +102,7 @@ js-tracer = [
     "reth-rpc/js-tracer",
     "reth-node-ethereum/js-tracer",
     "reth-rpc-eth-types/js-tracer",
+    "reth-rpc-eth-api/js-tracer",
 ]
 test-utils = [
     "reth-db/test-utils",
@@ -115,11 +119,11 @@ test-utils = [
     "reth-db-api/test-utils",
     "reth-provider/test-utils",
     "reth-transaction-pool/test-utils",
-    "reth-trie-db/test-utils",
     "reth-evm-ethereum/test-utils",
     "reth-node-ethereum/test-utils",
     "reth-primitives-traits/test-utils",
     "reth-tasks/test-utils",
+    "reth-concurrency/test-utils",
 ]
 trie-debug = [
     "reth-engine-tree/trie-debug",

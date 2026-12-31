@@ -13,6 +13,8 @@ use reth_primitives_traits::{
 ///
 /// - Compares the receipts root in the block header to the block body
 /// - Compares the gas used in the block header to the actual gas usage after execution
+/// - Compares the blob gas used in the block header to the blob gas consumed by the executed
+///   transactions if Cancun is active
 /// - Compares the computed Block Access List Hash to the value in the header if Amsterdam is active
 ///
 /// If `receipt_root_bloom` is provided, the pre-computed receipt root and logs bloom are used
@@ -36,10 +38,19 @@ where
         receipt_root_bloom,
         block_access_list_hash,
         false,
+        false,
+        false,
     )
 }
 
-/// Validate a block with regard to execution results, optionally allowing pre-Amsterdam BAL hashes.
+/// Validate a block with regard to execution results, optionally allowing pre-Amsterdam BAL hashes
+/// and skipping the blob gas used and requests hash comparisons.
+///
+/// `skip_blob_gas_used_check` only skips the comparison of the header blob gas used against the
+/// executed blob gas, and `skip_requests_hash_check` only skips the comparison of the header
+/// requests hash against the executed requests; all other checks, including the block access list
+/// hash, still run.
+#[expect(clippy::too_many_arguments, reason = "each argument is an independent check input")]
 pub(crate) fn validate_block_post_execution_with_bal_hashes<B, R, ChainSpec>(
     block: &RecoveredBlock<B>,
     chain_spec: &ChainSpec,
@@ -47,6 +58,8 @@ pub(crate) fn validate_block_post_execution_with_bal_hashes<B, R, ChainSpec>(
     receipt_root_bloom: Option<(B256, Bloom)>,
     block_access_list_hash: Option<B256>,
     allow_bal_hashes: bool,
+    skip_blob_gas_used_check: bool,
+    skip_requests_hash_check: bool,
 ) -> Result<(), ConsensusError>
 where
     B: Block,
@@ -59,6 +72,22 @@ where
             gas: GotExpected { got: result.gas_used, expected: block.header().gas_used() },
             gas_spent_by_tx: gas_spent_by_transactions(&result.receipts),
         })
+    }
+
+    // Pipeline bodies classified as empty skip pre-execution validation, so this is the only blob
+    // gas used check for them.
+    if !skip_blob_gas_used_check &&
+        chain_spec.is_cancun_active_at_timestamp(block.header().timestamp())
+    {
+        let Some(header_blob_gas_used) = block.header().blob_gas_used() else {
+            return Err(ConsensusError::BlobGasUsedMissing)
+        };
+        if header_blob_gas_used != result.blob_gas_used {
+            return Err(ConsensusError::BlobGasUsedDiff(GotExpected {
+                got: result.blob_gas_used,
+                expected: header_blob_gas_used,
+            }))
+        }
     }
 
     // Before Byzantium, receipts contained state root that would mean that expensive
@@ -98,7 +127,7 @@ where
             return Err(ConsensusError::RequestsHashMissing)
         };
         let requests_hash = result.requests.requests_hash();
-        if requests_hash != header_requests_hash {
+        if !skip_requests_hash_check && requests_hash != header_requests_hash {
             return Err(ConsensusError::BodyRequestsHashDiff(
                 GotExpected::new(requests_hash, header_requests_hash).into(),
             ))
@@ -110,8 +139,12 @@ where
         !chain_spec.is_amsterdam_active_at_timestamp(block.header().timestamp()) &&
         block.header().block_access_list_hash().is_some();
 
-    if (chain_spec.is_amsterdam_active_at_timestamp(block.header().timestamp()) ||
-        is_allowed_pre_amsterdam_bal_hash) &&
+    let is_amsterdam = chain_spec.is_amsterdam_active_at_timestamp(block.header().timestamp());
+    if is_amsterdam && block_access_list_hash.is_none() {
+        return Err(ConsensusError::BlockAccessListHashMissing)
+    }
+
+    if (is_amsterdam || is_allowed_pre_amsterdam_bal_hash) &&
         let Some(block_access_list_hash) = block_access_list_hash
     {
         let block_bal_hash = block.header().block_access_list_hash().unwrap_or_default();
@@ -127,7 +160,7 @@ where
 
 /// Calculate the receipts root, and compare it against the expected receipts root and logs
 /// bloom.
-fn verify_receipts<R: Receipt>(
+pub fn verify_receipts<R: Receipt>(
     expected_receipts_root: B256,
     expected_logs_bloom: Bloom,
     receipts: &[R],
@@ -149,7 +182,7 @@ fn verify_receipts<R: Receipt>(
 
 /// Compare the calculated receipts root with the expected receipts root, also compare
 /// the calculated logs bloom with the expected logs bloom.
-fn compare_receipts_root_and_logs_bloom(
+pub fn compare_receipts_root_and_logs_bloom(
     calculated_receipts_root: B256,
     calculated_logs_bloom: Bloom,
     expected_receipts_root: B256,
@@ -172,8 +205,9 @@ fn compare_receipts_root_and_logs_bloom(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
-    use alloy_primitives::{b256, hex};
+    use alloy_primitives::b256;
     use reth_ethereum_primitives::Receipt;
 
     #[test]
@@ -184,7 +218,7 @@ mod tests {
         // Compare against expected values
         assert!(verify_receipts(
             b256!("0x61353b4fb714dc1fccacbf7eafc4273e62f3d1eed716fe41b2a0cd2e12c63ebc"),
-            Bloom::from(hex!("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")),
+            Bloom::ZERO,
             &receipts
         )
         .is_ok());

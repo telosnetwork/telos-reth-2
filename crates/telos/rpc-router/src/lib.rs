@@ -21,6 +21,8 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const ROUTER_ERROR: i64 = -32070;
 const RESPONSE_LIMIT_MESSAGE: &str = "response exceeds configured size limit";
+const SIMULATION_BLOCK_RETRY_ATTEMPTS: usize = 3;
+const SIMULATION_BLOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 // Keep this aligned with reth_rpc_server_types::constants::DEFAULT_MAX_STORAGE_VALUES_SLOTS.
 const MAX_STORAGE_VALUES_SLOTS: usize = 1024;
 const MAX_ARCHIVE_STORAGE_CALLS_PER_DISPATCH: usize = MAX_STORAGE_VALUES_SLOTS;
@@ -318,6 +320,7 @@ pub struct RpcRouter {
     config: RouterConfig,
     live: Backend,
     archive: Backend,
+    compatibility_forwarder: Option<Backend>,
 }
 
 impl RpcRouter {
@@ -338,7 +341,18 @@ impl RpcRouter {
         let permits = Arc::new(Semaphore::new(config.max_inflight));
         let live = Backend::new(live, &config, permits.clone())?;
         let archive = Backend::new(archive, &config, permits)?;
-        Ok(Self { config, live, archive })
+        Ok(Self { config, live, archive, compatibility_forwarder: None })
+    }
+
+    /// Uses the archive for hash-pinned simulation and the incumbent for native forwarding.
+    pub fn with_legacy_rpc_compatibility(
+        mut self,
+        forwarder: BackendConfig,
+    ) -> Result<Self, RouterError> {
+        forwarder.validate()?;
+        self.compatibility_forwarder =
+            Some(Backend::new(forwarder, &self.config, self.live.permits.clone())?);
+        Ok(self)
     }
 
     /// Handles one JSON-RPC request or batch. `None` is returned for notifications-only input.
@@ -438,7 +452,43 @@ impl RpcRouter {
             }
         };
         let restores_legacy_block_fields = is_block_object_method(method);
-        let result = self.execute(plan, request, expects_response, &budget).await;
+        let result = match (&self.compatibility_forwarder, method, plan) {
+            (
+                Some(forwarder),
+                "eth_gasPrice" | "eth_maxPriorityFeePerGas" | "eth_sendRawTransaction",
+                _,
+            ) => forwarder.call(&request, expects_response, &budget).await,
+            (Some(_), "eth_call" | "eth_estimateGas", RoutePlan::Live) => {
+                if !expects_response {
+                    return None
+                }
+                let selector = match params.get(1) {
+                    Some(block) => block.get("blockNumber").unwrap_or(block).as_str(),
+                    None => Some("latest"),
+                };
+                let Some(selector) =
+                    selector.filter(|selector| *selector != "pending" && params.get(0).is_some())
+                else {
+                    return Some(error_response(
+                        response_id,
+                        INVALID_PARAMS,
+                        "simulation requires a transaction and a canonical block reference",
+                    ))
+                };
+                tokio::time::timeout(
+                    self.config.backend_timeout,
+                    self.simulate_at_live_block(request, selector, &budget),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RouterError::Backend {
+                        backend: "simulation",
+                        message: "simulation exceeded the backend deadline".to_owned(),
+                    })
+                })
+            }
+            (_, _, plan) => self.execute(plan, request, expects_response, &budget).await,
+        };
         match result {
             Ok(None) => None,
             Ok(Some(mut response)) => {
@@ -480,6 +530,85 @@ impl RpcRouter {
                 self.execute_logs(request, plan, expects_response, budget).await
             }
         }
+    }
+
+    async fn simulate_at_live_block(
+        &self,
+        mut request: Value,
+        selector: &str,
+        budget: &ResponseBudget,
+    ) -> Result<Option<Value>, RouterError> {
+        let lookup = |selector: Value| {
+            json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": "simulation-block",
+                "method": "eth_getBlockByNumber",
+                "params": [selector, false],
+            })
+        };
+        let requested_number = parse_quantity(selector).ok();
+        let live_block = self.live.call(&lookup(json!(selector)), true, budget).await?;
+        let number = live_block
+            .as_ref()
+            .and_then(|block| block.pointer("/result/number"))
+            .and_then(Value::as_str)
+            .filter(|number| {
+                parse_quantity(number).is_ok_and(|number| {
+                    requested_number.is_none_or(|requested| requested == number)
+                })
+            })
+            .ok_or_else(|| RouterError::Backend {
+                backend: "live",
+                message: "simulation block response has no valid block number".to_owned(),
+            })?
+            .to_owned();
+        let hash = response_block_hash(live_block, "live", "simulation block")?;
+        let pinned = lookup(json!(number));
+        let mut archive_block = self.archive.call(&pinned, true, budget).await?;
+        // The live listener can advance just before the archive applies the same block.
+        if matches!(selector, "latest" | "safe" | "finalized") {
+            for _ in 0..SIMULATION_BLOCK_RETRY_ATTEMPTS {
+                if !archive_block.as_ref().is_some_and(has_null_result) {
+                    break
+                }
+                tokio::time::sleep(SIMULATION_BLOCK_RETRY_INTERVAL).await;
+                archive_block = self.archive.call(&pinned, true, budget).await?;
+            }
+        }
+        if response_block_hash(archive_block, "archive", "simulation block")? != hash {
+            return Err(RouterError::Backend {
+                backend: "simulation",
+                message: "live and archive simulation block hashes differ".to_owned(),
+            })
+        }
+
+        let block = json!({"blockHash": hash, "requireCanonical": true});
+        let params = request.get_mut("params").and_then(Value::as_array_mut).ok_or_else(|| {
+            RouterError::Backend {
+                backend: "simulation",
+                message: "simulation request lost its positional parameters".to_owned(),
+            }
+        })?;
+        if let Some(selector) = params.get_mut(1) {
+            *selector = block;
+        } else {
+            params.push(block);
+        }
+
+        let response = self.archive.call(&request, true, budget).await?;
+        let (live_after, archive_after) = tokio::try_join!(
+            self.live.call(&pinned, true, budget),
+            self.archive.call(&pinned, true, budget),
+        )?;
+        if response_block_hash(live_after, "live", "simulation block")? != hash ||
+            response_block_hash(archive_after, "archive", "simulation block")? != hash
+        {
+            return Err(RouterError::Backend {
+                backend: "simulation",
+                message: "simulation block changed during the request".to_owned(),
+            })
+        }
+        Ok(response)
     }
 
     async fn execute_archive_storage_values(
@@ -1918,7 +2047,7 @@ mod tests {
     use super::*;
     use http::{header::CONTENT_TYPE, Request, Response};
     use http_body_util::BodyExt;
-    use jsonrpsee_server::{serve, HttpBody};
+    use jsonrpsee_server::{serve_with_graceful_shutdown, HttpBody};
     use std::{convert::Infallible, future::Future, sync::Mutex};
     use tokio::{net::TcpListener, task::JoinHandle};
     use tower::service_fn;
@@ -1955,7 +2084,9 @@ mod tests {
                     }
                 });
                 tokio::spawn(async move {
-                    serve(stream, service).await.unwrap();
+                    serve_with_graceful_shutdown(stream, service, std::future::pending())
+                        .await
+                        .unwrap();
                 });
             }
         });
@@ -1992,7 +2123,9 @@ mod tests {
                     }
                 });
                 tokio::spawn(async move {
-                    serve(stream, service).await.unwrap();
+                    serve_with_graceful_shutdown(stream, service, std::future::pending())
+                        .await
+                        .unwrap();
                 });
             }
         });
@@ -2784,6 +2917,124 @@ mod tests {
             1
         );
         live_task.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_simulation_pins_a_matching_canonical_hash() {
+        let hash = format!("0x{}", "aa".repeat(32));
+        let other_hash = format!("0x{}", "bb".repeat(32));
+        for fault in [None, Some("before"), Some("after"), Some("catch-up")] {
+            let (live, live_task) = spawn_backend({
+                let hash = hash.clone();
+                move |req| {
+                    let hash = hash.clone();
+                    async move {
+                        assert_eq!(req["method"], "eth_getBlockByNumber");
+                        json!({"jsonrpc":"2.0", "id":req["id"], "result":{"number":"0x3e8", "hash":hash}})
+                    }
+                }
+            }).await;
+            let (archive, archive_task) = spawn_backend({
+                let hash = hash.clone();
+                let other_hash = other_hash.clone();
+                let calls = Arc::new(AtomicUsize::new(0));
+                move |req| {
+                    let hash = hash.clone();
+                    let other_hash = other_hash.clone();
+                    let calls = calls.clone();
+                    async move {
+                        let result = if req["method"] == "eth_getBlockByNumber" {
+                            assert_eq!(req["params"], json!(["0x3e8", false]));
+                            let n = calls.fetch_add(1, Ordering::Relaxed);
+if fault == Some("catch-up") && n == 0 {
+    return json!({"jsonrpc":"2.0", "id":req["id"], "result":null})
+}
+                            let matched = fault != Some("before") && (fault != Some("after") || n == 0);
+                            json!({"number":"0x3e8", "hash": if matched { hash } else { other_hash }})
+                        } else {
+                            assert_ne!(fault, Some("before"));
+                            assert!(matches!(req["method"].as_str(), Some("eth_call" | "eth_estimateGas")));
+                            assert_eq!(req["params"][1], json!({"blockHash":hash, "requireCanonical":true}));
+                            json!("0x5208")
+                        };
+                        json!({"jsonrpc":"2.0", "id":req["id"], "result":result})
+                    }
+                }
+            }).await;
+            let (forwarder, forwarder_task) = spawn_backend(|req| async move {
+                assert_eq!(req["method"], "eth_gasPrice");
+                json!({"jsonrpc":"2.0", "id":req["id"], "result":"0xabc"})
+            })
+            .await;
+            let router = RpcRouter::new(
+                RouterConfig {
+                    live_history_start: LIVE_START,
+                    max_response_bytes: 32_768,
+                    max_batch_len: 8,
+                    max_inflight: 4,
+                    backend_timeout: Duration::from_secs(2),
+                },
+                BackendConfig { name: "live", url: live },
+                BackendConfig { name: "archive", url: archive },
+            )
+            .unwrap()
+            .with_legacy_rpc_compatibility(BackendConfig { name: "forwarder", url: forwarder })
+            .unwrap();
+            let call = router
+                .dispatch(json!({"jsonrpc":"2.0", "id":"call", "method":"eth_call", "params":[{}]}))
+                .await
+                .unwrap();
+            match fault {
+                None | Some("catch-up") => {
+                    assert_eq!(call, json!({"jsonrpc":"2.0", "id":"call", "result":"0x5208"}));
+                    let gas = router.dispatch(json!({"jsonrpc":"2.0", "id":10, "method":"eth_estimateGas", "params":[{}, {"blockNumber":"0x3e8"}]})).await.unwrap();
+                    assert_eq!(gas, json!({"jsonrpc":"2.0", "id":10, "result":"0x5208"}));
+                    let pending = router.dispatch(json!({"jsonrpc":"2.0", "id":11, "method":"eth_call", "params":[{}, "pending"]})).await.unwrap();
+                    assert_eq!(
+                        pending,
+                        error_response(
+                            json!(11),
+                            INVALID_PARAMS,
+                            "simulation requires a transaction and a canonical block reference"
+                        )
+                    );
+                    let nested = router.dispatch(json!({"jsonrpc":"2.0", "id":13, "method":"eth_call", "params":[{}, {"blockNumber":{"blockNumber":"0x3e8"}}]})).await.unwrap();
+                    assert_eq!(
+                        nested,
+                        error_response(
+                            json!(13),
+                            INVALID_PARAMS,
+                            "simulation requires a transaction and a canonical block reference"
+                        )
+                    );
+                    let price = router
+                        .dispatch(json!({"jsonrpc":"2.0", "id":12, "method":"eth_gasPrice"}))
+                        .await
+                        .unwrap();
+                    assert_eq!(price, json!({"jsonrpc":"2.0", "id":12, "result":"0xabc"}));
+                }
+                Some("before") => assert_eq!(
+                    call,
+                    error_response(
+                        json!("call"),
+                        ROUTER_ERROR,
+                        "simulation backend error: live and archive simulation block hashes differ"
+                    )
+                ),
+                Some("after") => assert_eq!(
+                    call,
+                    error_response(
+                        json!("call"),
+                        ROUTER_ERROR,
+                        "simulation backend error: simulation block changed during the request"
+                    )
+                ),
+                _ => unreachable!(),
+            }
+            live_task.abort();
+            archive_task.abort();
+            forwarder_task.abort();
+        }
     }
 
     #[tokio::test]

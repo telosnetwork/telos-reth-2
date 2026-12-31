@@ -1,17 +1,11 @@
 use crate::{
-    execute::ExecutableTxFor, ConfigureEvm, EvmEnvFor, ExecutionCtxFor, ExecutionReconciliation,
-    TxEnvFor,
+    execute::{ExecutableTxFor, ExecutableTxParts, RecoveredTx},
+    ConfigureEvm, EvmEnvFor, ExecutionCtxFor, TxEnvFor,
 };
 use alloy_consensus::transaction::Either;
-use alloy_evm::{
-    block::{BlockExecutionResult, ExecutableTxParts},
-    RecoveredTx,
-};
 use alloy_primitives::B256;
-use rayon::prelude::*;
-use reth_execution_errors::BlockExecutionError;
-use reth_primitives_traits::{BlockTy, HeaderTy, ReceiptTy, SealedBlock, TxTy};
-use revm::{database::State, Database};
+use reth_concurrency::sync::rayon::{iter::Map, prelude::*};
+use reth_primitives_traits::{BlockTy, HeaderTy, SealedBlock, TxTy};
 
 /// [`ConfigureEvm`] extension providing methods for executing payloads.
 pub trait ConfigureEngineEvm<ExecutionData>: ConfigureEvm {
@@ -39,7 +33,10 @@ pub trait ConfigureEngineEvm<ExecutionData>: ConfigureEvm {
     fn context_for_engine_block<'a>(
         &self,
         block: &'a SealedBlock<BlockTy<Self::Primitives>>,
-    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
+    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error>
+    where
+        Self: 'a,
+    {
         self.context_for_block(block)
     }
 
@@ -49,55 +46,11 @@ pub trait ConfigureEngineEvm<ExecutionData>: ConfigureEvm {
         payload: &ExecutionData,
     ) -> Result<impl ExecutableTxIterator<Self>, Self::Error>;
 
-    /// Applies chain-specific state required immediately before a payload transaction executes.
-    fn prepare_payload_transaction<DB>(
-        &self,
-        _payload: &ExecutionData,
-        _transaction_index: usize,
-        _state: &mut State<DB>,
-    ) -> Result<(), BlockExecutionError>
-    where
-        DB: Database,
-    {
-        Ok(())
-    }
-
-    /// Reconciles local execution with authenticated chain-specific execution data.
-    fn reconcile_payload_execution<DB>(
-        &self,
-        _payload: &ExecutionData,
-        _state: &mut State<DB>,
-        _result: &mut BlockExecutionResult<ReceiptTy<Self::Primitives>>,
-    ) -> Result<ExecutionReconciliation, BlockExecutionError>
-    where
-        DB: Database,
-    {
-        Ok(ExecutionReconciliation::Unchanged)
-    }
-
-    /// Reconciles a block buffered by the Engine API.
-    fn reconcile_engine_block_execution<DB>(
-        &self,
-        block: &SealedBlock<BlockTy<Self::Primitives>>,
-        state: &mut State<DB>,
-        result: &mut BlockExecutionResult<ReceiptTy<Self::Primitives>>,
-    ) -> Result<ExecutionReconciliation, BlockExecutionError>
-    where
-        DB: Database,
-    {
-        self.reconcile_block_execution(block, state, result)
-    }
-
     /// Checks a computed state root against the root stored in the payload header.
     ///
     /// Networks whose canonical headers carry an explicit placeholder can override this while
     /// retaining all other post-execution validation.
-    fn state_root_matches(
-        &self,
-        _payload: Option<&ExecutionData>,
-        computed: B256,
-        expected: B256,
-    ) -> bool {
+    fn state_root_matches(&self, computed: B256, expected: B256) -> bool {
         computed == expected
     }
 }
@@ -231,8 +184,8 @@ where
 {
     type Item = Either<L::Item, R::Item>;
     type Iter = Either<
-        rayon::iter::Map<L::Iter, fn(L::Item) -> Either<L::Item, R::Item>>,
-        rayon::iter::Map<R::Iter, fn(R::Item) -> Either<L::Item, R::Item>>,
+        Map<L::Iter, fn(L::Item) -> Either<L::Item, R::Item>>,
+        Map<R::Iter, fn(R::Item) -> Either<L::Item, R::Item>>,
     >;
 
     fn into_par_iter(self) -> Self::Iter {
@@ -261,9 +214,6 @@ where
         }
     }
 }
-
-// SAFETY: `EitherIter` is just a newtype over `Either<L, R>`.
-unsafe impl<L: Send, R: Send> Send for EitherIter<L, R> {}
 
 impl<A: ExecutableTxTuple, B: ExecutableTxTuple> ExecutableTxTuple for Either<A, B> {
     type RawTx = Either<A::RawTx, B::RawTx>;

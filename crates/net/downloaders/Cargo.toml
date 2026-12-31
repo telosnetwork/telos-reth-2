@@ -15,28 +15,30 @@ workspace = true
 # reth
 reth-config.workspace = true
 reth-consensus.workspace = true
+reth-eth-wire-types.workspace = true
 reth-network-p2p.workspace = true
 reth-network-peers.workspace = true
 reth-primitives-traits.workspace = true
 reth-storage-api.workspace = true
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-tasks.workspace = true
+reth-trie-common.workspace = true
 
 # optional deps for the test-utils feature
 reth-ethereum-primitives = { workspace = true, optional = true }
-reth-provider = { workspace = true, optional = true }
 reth-testing-utils = { workspace = true, optional = true }
 
 # ethereum
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
-alloy-rlp = { workspace = true, optional = true }
+alloy-rlp.workspace = true
 
 # async
 futures.workspace = true
 futures-util.workspace = true
 pin-project.workspace = true
-tokio = { workspace = true, features = ["sync", "fs", "io-util"] }
+tokio = { workspace = true, features = ["sync", "fs", "io-util", "rt"] }
 tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 async-compression = { workspace = true, features = ["gzip", "tokio"], optional = true }
@@ -46,7 +48,6 @@ reth-metrics.workspace = true
 metrics.workspace = true
 
 # misc
-rayon.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -71,8 +72,9 @@ alloy-rlp.workspace = true
 itertools.workspace = true
 
 [features]
+fuzz = ["reth-tasks/fuzz", "reth-concurrency/fuzz", "reth-trie-common/fuzz", "reth-provider/fuzz"]
 default = []
-file-client = ["dep:async-compression", "dep:alloy-rlp", "dep:itertools"]
+file-client = ["dep:async-compression", "dep:itertools"]
 test-utils = [
     "tempfile",
     "reth-consensus/test-utils",
@@ -84,4 +86,6 @@ test-utils = [
     "dep:reth-ethereum-primitives",
     "reth-ethereum-primitives?/test-utils",
     "reth-tasks/test-utils",
+    "reth-concurrency/test-utils",
+    "reth-trie-common/test-utils",
 ]

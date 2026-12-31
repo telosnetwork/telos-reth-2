@@ -1,17 +1,16 @@
 //! Support for maintaining the state of the transaction pool
 
 use crate::{
-    blobstore::{BlobSidecarConverter, BlobStoreCanonTracker, BlobStoreUpdates},
+    blobstore::{BlobStoreCanonTracker, BlobStoreUpdates, PooledBlobSidecar},
     error::PoolError,
     metrics::MaintainPoolMetrics,
     traits::{CanonicalStateUpdate, EthPoolTransaction, TransactionPool, TransactionPoolExt},
-    AllPoolTransactions, BlobTransactionSidecarVariant, BlockInfo, PoolTransaction, PoolUpdateKind,
-    TransactionOrigin,
+    BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
-use alloy_eips::{BlockNumberOrTag, Decodable2718, Encodable2718};
+use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
-    map::{AddressSet, HashSet},
+    map::{AddressSet, B256Set, HashSet},
     Address, BlockHash, BlockNumber, Bytes,
 };
 use alloy_rlp::Encodable;
@@ -161,6 +160,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
     // keeps track of mined blob transaction so we can clean finalized transactions
     let mut blob_store_tracker = BlobStoreCanonTracker::default();
 
+    // handle to the pool's blob store, used to skip cleanup while it holds no blobs
+    let blob_store = pool.blob_store();
+
     // keeps track of the latest finalized block
     let mut last_finalized_block =
         FinalizedBlockTracker::new(client.finalized_block_number().ok().flatten());
@@ -173,6 +175,10 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
     // the future that reloads accounts from state
     let mut reload_accounts_fut = Fuse::terminated();
+
+    // set when a reload failed because historical state is unavailable during pipeline sync,
+    // retrying is pointless until the next canonical state event
+    let mut wait_for_next_event = false;
 
     // eviction interval for stale non local txs
     let mut stale_eviction_interval = time::interval(config.max_tx_lifetime);
@@ -200,7 +206,10 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
         }
 
         // if we have accounts that are out of sync with the pool, we reload them in chunks
-        if !dirty_addresses.is_empty() && reload_accounts_fut.is_terminated() {
+        if !dirty_addresses.is_empty() &&
+            reload_accounts_fut.is_terminated() &&
+            !wait_for_next_event
+        {
             let (tx, rx) = oneshot::channel();
             let c = client.clone();
             let at = pool_info.last_seen_block_hash;
@@ -232,19 +241,24 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
         // check if we have a new finalized block
         if let Some(finalized) =
-            last_finalized_block.update(client.finalized_block_number().ok().flatten()) &&
-            let BlobStoreUpdates::Finalized(blobs) =
-                blob_store_tracker.on_finalized_block(finalized)
+            last_finalized_block.update(client.finalized_block_number().ok().flatten())
         {
-            metrics.inc_deleted_tracked_blobs(blobs.len());
-            // remove all finalized blobs from the blob store
-            pool.delete_blobs(blobs);
-            // and also do periodic cleanup
-            let pool = pool.clone();
-            task_spawner.spawn_blocking_task(async move {
-                debug!(target: "txpool", finalized_block = %finalized, "cleaning up blob store");
-                pool.cleanup_blobs();
-            });
+            if let BlobStoreUpdates::Finalized(blobs) =
+                blob_store_tracker.on_finalized_block(finalized)
+            {
+                metrics.inc_deleted_tracked_blobs(blobs.len());
+                // remove all finalized blobs from the blob store
+                pool.delete_blobs(blobs);
+            }
+            // and also do periodic cleanup, deletions of replaced or evicted blobs are only queued
+            // in the blob store until this runs, and queued blobs still count towards its length
+            if blob_store.blobs_len() > 0 {
+                let pool = pool.clone();
+                task_spawner.spawn_blocking_task(async move {
+                    debug!(target: "txpool", finalized_block = %finalized, "cleaning up blob store");
+                    pool.cleanup_blobs();
+                });
+            }
         }
 
         // outcomes of the futures we are waiting on
@@ -263,6 +277,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     break;
                 }
                 event = ev;
+                // state may have advanced, so allow reloading dirty accounts again
+                wait_for_next_event = false;
                 // on receiving the first event on start up, mark the pool as drifted to explicitly
                 // trigger revalidation and clear out outdated txs.
                 if first_event {
@@ -306,6 +322,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // Failed to load accounts from state
                 let (accs, err) = *res;
                 debug!(target: "txpool", %err, "failed to load accounts");
+                if matches!(err, ProviderError::StateUnavailableDuringSync) {
+                    wait_for_next_event = true;
+                }
                 dirty_addresses.extend(accs);
             }
             Some(Err(_)) => {
@@ -382,7 +401,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // all transactions mined in the new chain
                 let mined_transactions = new_blocks.transaction_hashes_vec();
                 let new_mined_transactions =
-                    mined_transactions.iter().copied().collect::<HashSet<_>>();
+                    mined_transactions.iter().copied().collect::<B256Set>();
 
                 // update the pool then re-inject the pruned transactions
                 // find all transactions that were mined in the old chain but not in the new chain
@@ -392,20 +411,20 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     .filter_map(|(signer, tx)| {
                         let tx = tx.clone().with_signer(*signer);
                         if tx.is_eip4844() {
-                            // reorged blobs no longer include the blob, which is necessary for
-                            // validating the transaction. Even though the transaction could have
-                            // been validated previously, we still need the blob in order to
-                            // accurately set the transaction's
-                            // encoded-length which is propagated over the network.
-                            pool.get_blob(*tx.tx_hash())
-                                .ok()
-                                .flatten()
-                                .map(Arc::unwrap_or_clone)
-                                .and_then(|sidecar| {
-                                    <P as TransactionPool>::Transaction::try_from_eip4844(
-                                        tx, sidecar,
-                                    )
-                                })
+                            // Restore the sidecar stripped by the block so validation and gossip
+                            // use the actual blob data, encoded length and availability.
+                            let hash = *tx.tx_hash();
+                            if let Some(sidecar) = blob_store.get(hash).ok()? {
+                                return P::Transaction::try_from_eip4844(
+                                    tx,
+                                    Arc::unwrap_or_clone(sidecar),
+                                )
+                            }
+                            let cells = blob_store.get_cell_sidecar(hash).ok()??;
+                            let sample = PooledBlobSidecar::from_cells(cells);
+                            let mut tx =
+                                P::Transaction::try_from_eip4844(tx, sample.sidecar().clone())?;
+                            tx.set_blob_sidecar(sample).then_some(tx)
                         } else {
                             <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
                         }
@@ -464,14 +483,17 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 if depth > max_update_depth {
                     maintained_state = MaintainedPoolState::Drifted;
                     debug!(target: "txpool", ?depth, "skipping deep canonical update");
-                    let info = BlockInfo {
-                        block_gas_limit: tip.header().gas_limit(),
-                        last_seen_block_hash: tip.hash(),
-                        last_seen_block_number: tip.number(),
-                        pending_basefee: pending_block_base_fee,
-                        pending_blob_fee: pending_block_blob_fee,
+                    // move the pool and the validator to the new tip without updating accounts or
+                    // removing mined transactions
+                    let update = CanonicalStateUpdate {
+                        new_tip: tip.sealed_block(),
+                        pending_block_base_fee,
+                        pending_block_blob_fee,
+                        changed_accounts: Vec::new(),
+                        mined_transactions: Vec::new(),
+                        update_kind: PoolUpdateKind::Commit,
                     };
-                    pool.set_block_info(info);
+                    pool.on_canonical_state_change(update);
 
                     // keep track of mined blob transactions
                     blob_store_tracker.add_new_chain_blocks(&blocks);
@@ -509,86 +531,6 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
                 // keep track of mined blob transactions
                 blob_store_tracker.add_new_chain_blocks(&blocks);
-
-                // If Osaka activates in 2 slots we need to convert blobs to new format.
-                if !chain_spec.is_osaka_active_at_timestamp(tip.timestamp()) &&
-                    !chain_spec.is_osaka_active_at_timestamp(tip.timestamp().saturating_add(12)) &&
-                    chain_spec.is_osaka_active_at_timestamp(tip.timestamp().saturating_add(24))
-                {
-                    let pool = pool.clone();
-                    let spawner = task_spawner.clone();
-                    let client = client.clone();
-                    task_spawner.spawn_task(async move {
-                        // Start converting not eaerlier than 4 seconds into current slot to ensure
-                        // that our pool only contains valid transactions for the next block (as
-                        // it's not Osaka yet).
-                        tokio::time::sleep(Duration::from_secs(4)).await;
-
-                        let mut interval = tokio::time::interval(Duration::from_secs(1));
-                        loop {
-                            // Loop and replace blob transactions until we reach Osaka transition
-                            // block after which no legacy blobs are going to be accepted.
-                            let last_iteration =
-                                client.latest_header().ok().flatten().is_none_or(|header| {
-                                    client
-                                        .chain_spec()
-                                        .is_osaka_active_at_timestamp(header.timestamp())
-                                });
-
-                            let AllPoolTransactions { pending, queued } = pool.all_transactions();
-                            for tx in pending.into_iter().chain(queued).filter(|tx| tx.is_eip4844())
-                            {
-                                let tx_hash = *tx.hash();
-
-                                // Fetch sidecar from the pool
-                                let Ok(Some(sidecar)) = pool.get_blob(tx_hash) else {
-                                    continue;
-                                };
-                                // Ensure it is a legacy blob
-                                if !sidecar.is_eip4844() {
-                                    continue;
-                                }
-                                // Remove transaction and sidecar from the pool, both are in memory
-                                // now
-                                let Some(tx) = pool.remove_transactions(vec![tx_hash]).pop() else {
-                                    continue;
-                                };
-                                pool.delete_blob(tx_hash);
-
-                                let BlobTransactionSidecarVariant::Eip4844(sidecar) =
-                                    Arc::unwrap_or_clone(sidecar)
-                                else {
-                                    continue;
-                                };
-
-                                let converter = BlobSidecarConverter::new();
-                                let pool = pool.clone();
-                                spawner.spawn_task(async move {
-                                    // Convert sidecar to EIP-7594 format
-                                    let Some(sidecar) = converter.convert(sidecar).await else {
-                                        return;
-                                    };
-
-                                    // Re-insert transaction with the new sidecar
-                                    let origin = tx.origin;
-                                    let Some(tx) = EthPoolTransaction::try_from_eip4844(
-                                        tx.to_consensus(),
-                                        sidecar.into(),
-                                    ) else {
-                                        return;
-                                    };
-                                    let _ = pool.add_transaction(origin, tx).await;
-                                });
-                            }
-
-                            if last_iteration {
-                                break;
-                            }
-
-                            interval.tick().await;
-                        }
-                    });
-                }
             }
         }
     }
@@ -770,12 +712,7 @@ where
 
     let local_transactions = local_transactions
         .into_iter()
-        .map(|tx| {
-            let consensus_tx = tx.to_consensus().into_inner();
-            let rlp_data = consensus_tx.encoded_2718();
-
-            TxBackup { rlp: rlp_data.into(), origin: tx.origin }
-        })
+        .map(|tx| TxBackup { rlp: tx.encoded_2718_consensus(), origin: tx.origin })
         .collect::<Vec<_>>();
 
     let json_data = match serde_json::to_string(&local_transactions) {
@@ -833,7 +770,7 @@ pub async fn backup_local_transactions_task<P>(
     pool: P,
     config: LocalTransactionBackupConfig,
 ) where
-    P: TransactionPool<Transaction: PoolTransaction<Consensus: SignedTransaction>> + Clone,
+    P: TransactionPool<Transaction: PoolTransaction<Consensus: SignedTransaction>>,
 {
     let Some(transactions_path) = config.transactions_path else {
         // nothing to do
@@ -856,14 +793,22 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore, validate::EthTransactionValidatorBuilder,
+        blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
+        error::{InvalidPoolTransactionError, PoolErrorKind},
+        test_utils::{blob_tx_without_blobs, TransactionBuilder},
+        validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
-    use alloy_eips::eip2718::Decodable2718;
-    use alloy_primitives::{hex, U256};
-    use reth_ethereum_primitives::PooledTransactionVariant;
+    use alloy_consensus::Header;
+    use alloy_eips::{
+        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718, eip7594::BlobCellMask,
+    };
+    use alloy_primitives::{address, hex, B256, U256};
+    use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_execution_types::Chain;
     use reth_fs_util as fs;
+    use reth_primitives_traits::{RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
 
@@ -889,10 +834,11 @@ mod tests {
         let provider = MockEthProvider::default().with_genesis_block();
         let transaction = EthPooledTransaction::from_pooled(tx.try_into_recovered().unwrap());
         let tx_to_cmp = transaction.clone();
-        let sender = hex!("1f9090aaE28b8a3dCeaDf281B0F12828e676c326").into();
+        let sender = address!("1f9090aaE28b8a3dCeaDf281B0F12828e676c326");
         provider.add_account(sender, ExtendedAccount::new(42, U256::MAX));
         let blob_store = InMemoryBlobStore::default();
         let validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
+            .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
             .build(blob_store.clone());
 
         let txpool = Pool::new(
@@ -923,6 +869,138 @@ mod tests {
         assert_eq!(txs.len(), 1);
 
         temp_dir.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deep_commit_refreshes_validator_head() {
+        // mainnet genesis has a 5,000 gas limit, which the validator picks up from the latest
+        // header
+        let provider = MockEthProvider::default().with_genesis_block();
+        let transaction = EthPooledTransaction::try_from_consensus(
+            TransactionBuilder::default()
+                .gas_limit(21_000)
+                .max_fee_per_gas(1_000_000_000)
+                .to(Address::ZERO)
+                .into_eip1559()
+                .try_into_recovered()
+                .unwrap(),
+        )
+        .unwrap();
+        provider.add_account(transaction.sender(), ExtendedAccount::new(0, U256::MAX));
+        let blob_store = InMemoryBlobStore::default();
+        let validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                .build(blob_store.clone());
+        let txpool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+
+        let err = txpool
+            .add_transaction(TransactionOrigin::External, transaction.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::ExceedsGasLimit(
+                21_000, 5_000
+            ))
+        ));
+
+        let config = MaintainPoolConfig::default();
+        let tip = RecoveredBlock::<Block>::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(
+                    Header {
+                        number: config.max_update_depth + 1,
+                        gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                        ..Default::default()
+                    },
+                    B256::random(),
+                ),
+                Default::default(),
+            ),
+            Default::default(),
+        );
+        let commit: CanonStateNotification = CanonStateNotification::Commit {
+            new: Arc::new(Chain::new(vec![tip], Default::default(), Default::default())),
+        };
+        let maintain = maintain_transaction_pool(
+            provider,
+            txpool.clone(),
+            futures::stream::iter([commit]),
+            Runtime::test(),
+            config,
+        );
+        time::timeout(Duration::from_secs(10), maintain).await.unwrap();
+        assert_eq!(txpool.block_info().last_seen_block_number, config.max_update_depth + 1);
+
+        let hash = *transaction.hash();
+        let added = txpool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
+        assert_eq!(added.hash, hash);
+    }
+
+    #[tokio::test]
+    async fn reorg_reinserts_a_sample_with_its_stored_mask() {
+        let (transaction, all_cells) = blob_tx_without_blobs(1);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        let mask = BlobCellMask::from_bits(1 | 1 << 100);
+        let sample = BlobTransactionCellSidecar::new(
+            all_cells.commitments().to_vec(),
+            all_cells.proofs().to_vec(),
+            all_cells.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_store = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        blob_store.insert_cells(hash, sample).unwrap();
+
+        let provider = MockEthProvider::default().with_genesis_block();
+        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        let validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                .set_cancun(true)
+                .set_osaka(true)
+                .build::<EthPooledTransaction, _>(blob_store.clone());
+        let pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+
+        let header =
+            Header { number: 1, gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M, ..Default::default() };
+        let old = RecoveredBlock::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(header.clone(), B256::random()),
+                BlockBody {
+                    transactions: vec![transaction.clone_into_consensus().into_inner()],
+                    ..Default::default()
+                },
+            ),
+            vec![sender],
+        );
+        let new = RecoveredBlock::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(header, B256::random()),
+                BlockBody::default(),
+            ),
+            Vec::new(),
+        );
+        let event: CanonStateNotification = CanonStateNotification::Reorg {
+            old: Arc::new(Chain::new(vec![old], Default::default(), Default::default())),
+            new: Arc::new(Chain::new(vec![new], Default::default(), Default::default())),
+        };
+        let maintain = maintain_transaction_pool(
+            provider,
+            pool.clone(),
+            futures::stream::iter([event]),
+            Runtime::test(),
+            MaintainPoolConfig::default(),
+        );
+        time::timeout(Duration::from_secs(10), maintain).await.unwrap();
+
+        let reinserted = pool.get(&hash).expect("sampled transaction should be reinserted");
+        assert_eq!(reinserted.transaction.blob_cell_availability().unwrap().get(), mask);
+        assert!(pool.get_blob(hash).unwrap().is_none());
     }
 
     #[test]

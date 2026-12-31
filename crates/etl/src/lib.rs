@@ -24,7 +24,7 @@ use std::{
 /// Key len and Value len encode use [`usize::to_be_bytes()`] the length is 8.
 const KV_LEN: usize = 8;
 
-use rayon::prelude::*;
+use reth_concurrency::sync::rayon::prelude::*;
 use reth_db_api::table::{Compress, Encode, Key, Value};
 use tempfile::{NamedTempFile, TempDir};
 
@@ -299,10 +299,7 @@ mod tests {
 
         for (id, entry) in collector.iter().unwrap().enumerate() {
             let expected = entries[id];
-            assert_eq!(
-                entry.unwrap(),
-                (expected.0.encode().to_vec(), expected.1.compress().clone())
-            );
+            assert_eq!(entry.unwrap(), (expected.0.encode().to_vec(), expected.1.compress()));
         }
 
         let temp_dir_path = collector.dir.as_ref().unwrap().path().to_path_buf();

@@ -23,7 +23,7 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use parking_lot::{RwLock, RwLockReadGuard};
 use reth_exex_types::ExExNotification;
-use reth_tracing::tracing::{debug, instrument};
+use tracing::{debug, instrument};
 
 /// WAL is a write-ahead log (WAL) that stores the notifications sent to ExExes.
 ///
@@ -55,7 +55,9 @@ where
     }
 
     /// Commits the notification to WAL.
-    pub fn commit(&self, notification: &ExExNotification<N>) -> WalResult<()> {
+    ///
+    /// Returns the ID of the file the notification was written to.
+    pub fn commit(&self, notification: &ExExNotification<N>) -> WalResult<u32> {
         self.inner.commit(notification)
     }
 
@@ -64,7 +66,17 @@ where
     /// The caller should check that all ExExes are on the canonical chain and will not need any
     /// blocks from the WAL below the provided block, inclusive.
     pub fn finalize(&self, to_block: BlockNumHash) -> WalResult<()> {
-        self.inner.finalize(to_block)
+        self.inner.finalize(to_block, None)
+    }
+
+    /// Finalizes the WAL like [`Self::finalize`], but keeps notifications with file IDs of at
+    /// least `retain_from`, if any.
+    pub(crate) fn finalize_retaining(
+        &self,
+        to_block: BlockNumHash,
+        retain_from: Option<u32>,
+    ) -> WalResult<()> {
+        self.inner.finalize(to_block, retain_from)
     }
 
     /// Returns an iterator over all notifications in the WAL.
@@ -77,6 +89,15 @@ where
     /// Returns the number of blocks in the WAL.
     pub fn num_blocks(&self) -> usize {
         self.inner.block_cache().num_blocks()
+    }
+
+    /// Reads a notification retained for delivery by the manager.
+    pub(crate) fn read_notification(&self, file_id: u32) -> WalResult<ExExNotification<N>> {
+        self.inner
+            .storage
+            .read_notification(file_id)?
+            .map(|(notification, _)| notification)
+            .ok_or(WalError::FileNotFound(file_id))
     }
 }
 
@@ -113,13 +134,14 @@ where
     /// Fills the block cache with the notifications from the storage.
     #[instrument(skip(self))]
     fn fill_block_cache(&self) -> WalResult<()> {
-        let Some(files_range) = self.storage.files_range()? else { return Ok(()) };
-        self.next_file_id.store(files_range.end() + 1, Ordering::Relaxed);
+        let file_ids = self.storage.file_ids()?;
+        let Some(last_file_id) = file_ids.last() else { return Ok(()) };
+        self.next_file_id.store(last_file_id + 1, Ordering::Relaxed);
 
         let mut block_cache = self.block_cache.write();
         let mut notifications_size = 0;
 
-        for entry in self.storage.iter_notifications(files_range) {
+        for entry in self.storage.iter_notifications(file_ids) {
             let (file_id, size, notification) = entry?;
 
             notifications_size += size;
@@ -147,7 +169,7 @@ where
         reverted_block_range = ?notification.reverted_chain().as_ref().map(|chain| chain.range()),
         committed_block_range = ?notification.committed_chain().as_ref().map(|chain| chain.range())
     ))]
-    fn commit(&self, notification: &ExExNotification<N>) -> WalResult<()> {
+    fn commit(&self, notification: &ExExNotification<N>) -> WalResult<u32> {
         let mut block_cache = self.block_cache.write();
 
         let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
@@ -158,13 +180,13 @@ where
 
         self.update_metrics(&block_cache, size as i64);
 
-        Ok(())
+        Ok(file_id)
     }
 
     #[instrument(skip(self))]
-    fn finalize(&self, to_block: BlockNumHash) -> WalResult<()> {
+    fn finalize(&self, to_block: BlockNumHash, retain_from: Option<u32>) -> WalResult<()> {
         let mut block_cache = self.block_cache.write();
-        let file_ids = block_cache.remove_before(to_block.number);
+        let file_ids = block_cache.remove_before(to_block.number, retain_from);
 
         // Remove notifications from the storage.
         if file_ids.is_empty() {
@@ -198,11 +220,9 @@ where
     fn iter_notifications(
         &self,
     ) -> WalResult<Box<dyn Iterator<Item = WalResult<ExExNotification<N>>> + '_>> {
-        let Some(range) = self.storage.files_range()? else {
-            return Ok(Box::new(std::iter::empty()))
-        };
-
-        Ok(Box::new(self.storage.iter_notifications(range).map(|entry| Ok(entry?.2))))
+        Ok(Box::new(
+            self.storage.iter_notifications(self.storage.file_ids()?).map(|entry| Ok(entry?.2)),
+        ))
     }
 }
 
@@ -238,6 +258,7 @@ mod tests {
     use crate::wal::{cache::CachedBlock, error::WalResult, Wal};
     use alloy_primitives::B256;
     use itertools::Itertools;
+    use reth_ethereum_primitives::EthPrimitives;
     use reth_exex_types::ExExNotification;
     use reth_provider::Chain;
     use reth_testing_utils::generators::{
@@ -246,13 +267,11 @@ mod tests {
     use std::{collections::BTreeMap, sync::Arc};
 
     fn read_notifications(wal: &Wal) -> WalResult<Vec<ExExNotification>> {
-        wal.inner.storage.files_range()?.map_or(Ok(Vec::new()), |range| {
-            wal.inner
-                .storage
-                .iter_notifications(range)
-                .map(|entry| entry.map(|(_, _, n)| n))
-                .collect()
-        })
+        wal.inner
+            .storage
+            .iter_notifications(wal.inner.storage.file_ids()?)
+            .map(|entry| entry.map(|(_, _, n)| n))
+            .collect()
     }
 
     fn sort_committed_blocks(
@@ -519,6 +538,46 @@ mod tests {
             )
         );
         assert_eq!(read_notifications(&wal)?, vec![committed_notification_2, reorged_notification]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_finalize_with_sparse_file_ids() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::<EthPrimitives>::new(&temp_dir)?;
+
+        let blocks = random_block_range(&mut rng, 0..=5, BlockRangeParams::default())
+            .into_iter()
+            .map(|block| block.try_recover())
+            .collect::<Result<Vec<_>, _>>()?;
+        let chain = |range: std::ops::RangeInclusive<usize>| {
+            Arc::new(Chain::new(blocks[range].to_vec(), Default::default(), BTreeMap::new()))
+        };
+
+        let commit_to_four = ExExNotification::ChainCommitted { new: chain(1..=4) };
+        let revert_to_two = ExExNotification::ChainReverted { old: chain(2..=4) };
+        let commit_two = ExExNotification::ChainCommitted { new: chain(2..=2) };
+        let commit_to_five = ExExNotification::ChainCommitted { new: chain(3..=5) };
+
+        wal.commit(&commit_to_four)?;
+        wal.commit(&revert_to_two)?;
+        wal.commit(&commit_two)?;
+        wal.commit(&commit_to_five)?;
+        assert_eq!(wal.inner.storage.file_ids()?, vec![0, 1, 2, 3]);
+
+        // File 2 has a lower maximum block than the surrounding notifications, so finalizing it
+        // leaves a gap in the file ID sequence.
+        wal.finalize((blocks[2].number, blocks[2].hash()).into())?;
+        assert_eq!(wal.inner.storage.file_ids()?, vec![0, 1, 3]);
+
+        let wal = Wal::<EthPrimitives>::new(&temp_dir)?;
+        assert_eq!(read_notifications(&wal)?, vec![commit_to_four, revert_to_two, commit_to_five]);
+
+        wal.commit(&commit_two)?;
+        assert_eq!(wal.inner.storage.file_ids()?, vec![0, 1, 3, 4]);
 
         Ok(())
     }

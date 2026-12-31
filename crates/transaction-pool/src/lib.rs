@@ -71,7 +71,7 @@
 //!   activation)
 //! - **Size**: Input data ≤ 128KB (default)
 //! - **Gas**: Limit ≤ block gas limit
-//! - **Fees**: Priority fee ≤ max fee; local tx fee cap; external minimum priority fee
+//! - **Fees**: Priority fee ≤ max fee; local tx fee cap; minimum priority fee
 //! - **Chain ID**: Must match current chain
 //! - **Intrinsic Gas**: Sufficient for data and access lists
 //! - **Blobs** (EIP-4844): Valid count, KZG proofs
@@ -305,9 +305,9 @@ pub use crate::{
 use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::BlobTransactionSidecarVariant,
+    eip7594::{BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarVariant},
 };
-use alloy_primitives::{map::AddressSet, Address, TxHash, B128, B256, U256};
+use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
 use aquamarine as _;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_eth_wire_types::HandleMempoolData;
@@ -574,7 +574,7 @@ where
         tx_hashes: Vec<TxHash>,
         limit: GetPooledTransactionLimit,
     ) -> Vec<<<V as TransactionValidator>::Transaction as PoolTransaction>::Pooled> {
-        self.pool.get_pooled_transaction_elements(tx_hashes, limit)
+        self.pool.get_pooled_transaction_elements(tx_hashes, limit, BlobSidecarEncoding::WithBlobs)
     }
 
     fn append_pooled_transaction_elements(
@@ -583,7 +583,24 @@ where
         limit: GetPooledTransactionLimit,
         out: &mut Vec<<<V as TransactionValidator>::Transaction as PoolTransaction>::Pooled>,
     ) {
-        self.pool.append_pooled_transaction_elements(tx_hashes, limit, out)
+        self.pool.append_pooled_transaction_elements(
+            tx_hashes,
+            limit,
+            BlobSidecarEncoding::WithBlobs,
+            out,
+        )
+    }
+
+    fn get_pooled_transaction_elements_without_blobs(
+        &self,
+        tx_hashes: Vec<TxHash>,
+        limit: GetPooledTransactionLimit,
+    ) -> Vec<<<V as TransactionValidator>::Transaction as PoolTransaction>::Pooled> {
+        self.pool.get_pooled_transaction_elements(
+            tx_hashes,
+            limit,
+            BlobSidecarEncoding::WithoutBlobs,
+        )
     }
 
     fn get_pooled_transaction_element(
@@ -639,6 +656,13 @@ where
 
     fn all_transactions(&self) -> AllPoolTransactions<Self::Transaction> {
         self.pool.all_transactions()
+    }
+
+    fn all_transactions_by_sender(
+        &self,
+        sender: Address,
+    ) -> AllPoolTransactions<Self::Transaction> {
+        self.pool.all_transactions_by_sender(sender)
     }
 
     fn all_transaction_hashes(&self) -> Vec<TxHash> {
@@ -817,9 +841,9 @@ where
     fn get_blobs_for_versioned_hashes_v4(
         &self,
         versioned_hashes: &[B256],
-        indices_bitarray: B128,
+        cell_mask: BlobCellMask,
     ) -> Result<Vec<Option<BlobCellsAndProofsV1>>, BlobStoreError> {
-        self.pool.blob_store().get_by_versioned_hashes_v4(versioned_hashes, indices_bitarray)
+        self.pool.blob_store().get_by_versioned_hashes_v4(versioned_hashes, cell_mask)
     }
 
     fn has_blobs_for_versioned_hashes(

@@ -148,12 +148,14 @@ impl SessionError for EthStreamError {
                                     DisconnectReason::ProtocolBreach
                             )
                     ) | P2PStreamError::UnknownReservedMessageId(_) |
+                        P2PStreamError::UnknownSubprotocolMessageId(_) |
                         P2PStreamError::EmptyProtocolMessage |
                         P2PStreamError::ParseSharedCapability(_) |
                         P2PStreamError::CapabilityNotShared |
+                        // `UselessPeer` is not fatal here: peer rotation sends it to healthy
+                        // peers on established sessions.
                         P2PStreamError::Disconnected(
-                            DisconnectReason::UselessPeer |
-                                DisconnectReason::IncompatibleP2PProtocolVersion |
+                            DisconnectReason::IncompatibleP2PProtocolVersion |
                                 DisconnectReason::ProtocolBreach
                         ) |
                         P2PStreamError::MismatchedProtocolVersion { .. }
@@ -187,13 +189,13 @@ impl SessionError for EthStreamError {
         if let Some(err) = self.as_disconnected() {
             return match err {
                 DisconnectReason::TooManyPeers |
+                DisconnectReason::UselessPeer |
                 DisconnectReason::AlreadyConnected |
                 DisconnectReason::PingTimeout |
                 DisconnectReason::DisconnectRequested |
                 DisconnectReason::TcpSubsystemError => Some(BackoffKind::Low),
 
                 DisconnectReason::ProtocolBreach |
-                DisconnectReason::UselessPeer |
                 DisconnectReason::IncompatibleP2PProtocolVersion |
                 DisconnectReason::NullNodeIdentity |
                 DisconnectReason::ClientQuitting |
@@ -216,16 +218,23 @@ impl SessionError for EthStreamError {
                 P2PStreamError::HandshakeError(P2PHandshakeError::NoResponse) |
                 P2PStreamError::PingTimeout,
             ) => Some(BackoffKind::Low),
-            // malformed messages
+            // malformed or abusive messages
             Self::P2PStreamError(
                 P2PStreamError::Rlp(_) |
                 P2PStreamError::UnknownReservedMessageId(_) |
+                P2PStreamError::UnknownSubprotocolMessageId(_) |
                 P2PStreamError::UnknownDisconnectReason(_) |
                 P2PStreamError::MessageTooBig { .. } |
+                P2PStreamError::SubprotocolMessageTooBig { .. } |
                 P2PStreamError::EmptyProtocolMessage |
+                P2PStreamError::InvalidPingPongPayload(_) |
+                P2PStreamError::TooManyPings |
                 P2PStreamError::PingerError(_) |
                 P2PStreamError::Snap(_),
             ) => Some(BackoffKind::Medium),
+            Self::P2PStreamError(P2PStreamError::SubprotocolInboundBufferFull { .. }) => {
+                Some(BackoffKind::Low)
+            }
             Self::EthHandshakeError(EthHandshakeError::InvalidFork(_)) => {
                 // the remote can come back online after updating client version, so we can back off
                 // for a bit
@@ -251,13 +260,20 @@ impl SessionError for PendingSessionHandshakeError {
                     ECIESErrorImpl::Secp256k1(_) |
                     ECIESErrorImpl::InvalidHandshake { .. }
             ),
+            // A peer that announces someone else's node id is broken or hostile, and its discovery
+            // record cannot be trusted to point at a usable peer.
+            Self::UnexpectedHandshakeIdentity(_) => true,
             Self::Timeout | Self::UnsupportedExtraCapability => false,
         }
     }
 
     fn is_fatal_protocol_error(&self) -> bool {
         match self {
-            Self::Eth(eth) => eth.is_fatal_protocol_error(),
+            // During session setup, `UselessPeer` means the remote has no use for us at all.
+            Self::Eth(eth) => {
+                eth.is_fatal_protocol_error() ||
+                    eth.as_disconnected() == Some(DisconnectReason::UselessPeer)
+            }
             Self::Ecies(err) => matches!(
                 err.inner(),
                 ECIESErrorImpl::TagCheckDecryptFailed |
@@ -270,7 +286,7 @@ impl SessionError for PendingSessionHandshakeError {
                     ECIESErrorImpl::InvalidHandshake { .. }
             ),
             Self::Timeout => false,
-            Self::UnsupportedExtraCapability => true,
+            Self::UnsupportedExtraCapability | Self::UnexpectedHandshakeIdentity(_) => true,
         }
     }
 
@@ -279,7 +295,9 @@ impl SessionError for PendingSessionHandshakeError {
             Self::Eth(eth) => eth.should_backoff(),
             Self::Ecies(_) => Some(BackoffKind::Low),
             Self::Timeout => Some(BackoffKind::Medium),
-            Self::UnsupportedExtraCapability => Some(BackoffKind::High),
+            Self::UnsupportedExtraCapability | Self::UnexpectedHandshakeIdentity(_) => {
+                Some(BackoffKind::High)
+            }
         }
     }
 }
@@ -322,6 +340,21 @@ mod tests {
         ));
 
         assert!(err.is_fatal_protocol_error());
+
+        // Peer rotation sends `UselessPeer` on established sessions.
+        let err = EthStreamError::P2PStreamError(P2PStreamError::Disconnected(
+            DisconnectReason::UselessPeer,
+        ));
+        assert!(!err.is_fatal_protocol_error());
+        assert!(PendingSessionHandshakeError::Eth(err).is_fatal_protocol_error());
+    }
+
+    #[test]
+    fn ecies_unreadable_stream_is_not_banned() {
+        let err = PendingSessionHandshakeError::Ecies(ECIESErrorImpl::UnreadableStream.into());
+
+        assert!(!err.is_fatal_protocol_error());
+        assert!(!err.merits_discovery_ban());
     }
 
     #[test]
@@ -333,10 +366,47 @@ mod tests {
         assert_eq!(err.as_disconnected(), Some(DisconnectReason::TooManyPeers));
         assert_eq!(err.should_backoff(), Some(BackoffKind::Low));
 
+        let err = EthStreamError::P2PStreamError(P2PStreamError::Disconnected(
+            DisconnectReason::UselessPeer,
+        ));
+        assert_eq!(err.should_backoff(), Some(BackoffKind::Low));
+
         let err = EthStreamError::P2PStreamError(P2PStreamError::HandshakeError(
             P2PHandshakeError::NoResponse,
         ));
         assert_eq!(err.should_backoff(), Some(BackoffKind::Low));
+
+        let err = EthStreamError::P2PStreamError(P2PStreamError::InvalidPingPongPayload(0x02));
+        assert_eq!(err.should_backoff(), Some(BackoffKind::Medium));
+
+        let err = EthStreamError::P2PStreamError(P2PStreamError::TooManyPings);
+        assert!(err.is_protocol_breach());
+        assert_eq!(err.should_backoff(), Some(BackoffKind::Medium));
+    }
+
+    #[test]
+    fn subprotocol_ingress_errors_have_distinct_reputation_outcomes() {
+        let capability = reth_eth_wire::Capability::new_static("test", 1);
+        let unknown =
+            EthStreamError::P2PStreamError(P2PStreamError::UnknownSubprotocolMessageId(0xff));
+        assert!(unknown.is_protocol_breach());
+        assert!(unknown.is_fatal_protocol_error());
+
+        let oversized = EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+            capability: capability.clone(),
+            message_size: 5,
+            max_size: 4,
+        });
+        assert!(!oversized.is_protocol_breach());
+        assert!(!oversized.is_fatal_protocol_error());
+        assert_eq!(oversized.should_backoff(), Some(BackoffKind::Medium));
+
+        let full = EthStreamError::P2PStreamError(P2PStreamError::SubprotocolInboundBufferFull {
+            capability,
+        });
+        assert!(!full.is_protocol_breach());
+        assert!(!full.is_fatal_protocol_error());
+        assert_eq!(full.should_backoff(), Some(BackoffKind::Low));
     }
 
     #[test]

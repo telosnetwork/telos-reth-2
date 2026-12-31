@@ -13,8 +13,7 @@ workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive", "std"] }
 alloy-primitives = { workspace = true, features = ["serde", "std"] }
-revm = { workspace = true, features = ["std"] }
-tracing.workspace = true
+evm2 = { workspace = true, features = ["std"] }
 reth-ethereum-primitives.workspace = true
 reth-ethereum-engine-primitives.workspace = true
 reth-payload-primitives.workspace = true
@@ -23,3 +22,6 @@ alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-rpc-types-engine.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+revm = { workspace = true, features = ["std"] }

@@ -1,5 +1,9 @@
 use alloy_primitives::{keccak256, B256};
 use itertools::Itertools;
+use reth_concurrency::sync::{
+    channel::mpsc::{self, Receiver},
+    rayon,
+};
 use reth_config::config::{EtlConfig, HashingConfig};
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
@@ -21,7 +25,6 @@ use std::{
     collections::BTreeSet,
     fmt::Debug,
     ops::{Range, RangeInclusive},
-    sync::mpsc::{self, Receiver},
 };
 use tracing::*;
 
@@ -117,8 +120,8 @@ impl AccountHashingStage {
                 let Account { nonce, balance, .. } = acc;
                 let prev_acc = Account {
                     nonce: nonce - 1,
-                    balance: balance - U256::from(1),
-                    bytecode_hash: None,
+                    balance: balance - U256::ONE,
+                    ..Default::default()
                 };
                 let acc_before_tx = AccountBeforeTx { address: *addr, info: Some(prev_acc) };
                 acc_changeset_cursor.append(t, &acc_before_tx)?;
@@ -219,7 +222,7 @@ where
                 if index > 0 && index.is_multiple_of(interval) {
                     info!(
                         target: "sync::stages::hashing_account",
-                        progress = %format!("{:.2}%", (index as f64 / total_hashes as f64) * 100.0),
+                        progress = %format_args!("{:.2}%", (index as f64 / total_hashes as f64) * 100.0),
                         "Inserting hashes"
                     );
                 }
@@ -235,7 +238,7 @@ where
                     ..Default::default()
                 });
 
-            Ok(ExecOutput { checkpoint, done: true })
+            Ok(ExecOutput::done(checkpoint))
         } else {
             // Stream changesets entry-by-entry, bounded by both block count
             // (commit_threshold) and entry count (commit_entries), whichever comes first.
@@ -462,8 +465,8 @@ mod tests {
                         let Account { nonce, balance, .. } = account;
                         let old_acc = Account {
                             nonce: nonce - 1,
-                            balance: balance - U256::from(1),
-                            bytecode_hash: None,
+                            balance: balance - U256::ONE,
+                            ..Default::default()
                         };
                         let hashed_addr = keccak256(address);
                         if let Some((_, acc)) = hashed_acc_cursor.seek_exact(hashed_addr)? {

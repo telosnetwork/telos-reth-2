@@ -33,7 +33,7 @@ impl<H: BlockHeader> EthResponseValidator for RequestResult<Vec<H>> {
             Ok(headers) => {
                 let request_length = headers.len() as u64;
 
-                if request_length <= 1 && request.limit != request_length {
+                if (request_length == 0 && request.limit > 0) || request_length > request.limit {
                     return true
                 }
 
@@ -65,6 +65,7 @@ impl<H: BlockHeader> EthResponseValidator for RequestResult<Vec<H>> {
                 RequestError::ChannelClosed |
                 RequestError::ConnectionDropped |
                 RequestError::UnsupportedCapability |
+                RequestError::InvalidRequest |
                 RequestError::BadResponse => None,
                 RequestError::Timeout => Some(ReputationChangeKind::Timeout),
             }
@@ -99,6 +100,10 @@ pub enum RequestError {
     /// Indicates a bad response was received.
     #[display("received bad response")]
     BadResponse,
+    /// The locally supplied request is invalid and was rejected before sending.
+    /// This error must not affect peer reputation and is not retryable without fixing the request.
+    #[display("invalid local request")]
+    InvalidRequest,
 }
 
 // === impl RequestError ===
@@ -154,9 +159,9 @@ pub enum DownloadError {
     /// Received a response to a request with unexpected start block
     #[display("headers response starts at unexpected block: {_0}")]
     HeadersResponseStartBlockMismatch(GotExpected<u64>),
-    /// Received headers with less than expected items.
-    #[display("received less headers than expected: {_0}")]
-    HeadersResponseTooShort(GotExpected<u64>),
+    /// Received more headers than requested.
+    #[display("received more headers than requested: {_0}")]
+    HeadersResponseTooLong(GotExpected<u64>),
 
     /* ==================== BODIES ERRORS ==================== */
     /// Block validation failed
@@ -222,6 +227,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_local_requests_are_not_retryable_or_peer_faults() {
+        let result: RequestResult<Vec<Header>> = Err(RequestError::InvalidRequest);
+        assert!(!RequestError::InvalidRequest.is_retryable());
+        assert_eq!(result.reputation_change_err(), None);
+        assert_eq!(RequestError::InvalidRequest.to_string(), "invalid local request");
+    }
+
+    #[test]
     fn test_is_likely_bad_headers_response() {
         let request =
             HeadersRequest { start: 0u64.into(), limit: 0, direction: Default::default() };
@@ -231,6 +244,16 @@ mod tests {
         let request =
             HeadersRequest { start: 0u64.into(), limit: 1, direction: Default::default() };
         let headers: Vec<Header> = vec![];
+        assert!(Ok(headers).is_likely_bad_headers_response(&request));
+
+        let request =
+            HeadersRequest { start: 0u64.into(), limit: 2, direction: Default::default() };
+        let headers = vec![Header::default()];
+        assert!(!Ok(headers).is_likely_bad_headers_response(&request));
+
+        let request =
+            HeadersRequest { start: 0u64.into(), limit: 1, direction: Default::default() };
+        let headers = vec![Header::default(), Header::default()];
         assert!(Ok(headers).is_likely_bad_headers_response(&request));
     }
 }

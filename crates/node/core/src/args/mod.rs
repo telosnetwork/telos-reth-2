@@ -34,7 +34,9 @@ pub use metric::MetricArgs;
 
 /// `PayloadBuilderArgs` struct for configuring the payload builder
 mod payload_builder;
-pub use payload_builder::{DefaultPayloadBuilderValues, PayloadBuilderArgs};
+pub use payload_builder::{
+    DefaultPayloadBuilderValues, PayloadBuilderArgs, PayloadBuilderDefaultsError,
+};
 
 /// Stage related arguments
 mod stage;
@@ -50,7 +52,7 @@ pub use txpool::{DefaultTxPoolValues, TxPoolArgs};
 
 /// DevArgs for configuring the dev testnet
 mod dev;
-pub use dev::DevArgs;
+pub use dev::{DefaultDevArgs, DevArgs};
 
 /// PruneArgs for configuring the pruning and full node
 mod pruning;

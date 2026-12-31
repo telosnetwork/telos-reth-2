@@ -1,9 +1,10 @@
 use super::{HashedCursor, HashedCursorFactory, HashedStorageCursor};
-use crate::forward_cursor::ForwardInMemoryCursor;
+use crate::{cursor_position::CursorPosition, forward_cursor::ForwardInMemoryCursor};
 use alloy_primitives::{B256, U256};
 use reth_primitives_traits::Account;
 use reth_storage_errors::db::DatabaseError;
 use reth_trie_common::HashedPostStateSorted;
+use std::ops::Bound;
 
 /// The hashed cursor factory for the post state.
 #[derive(Clone, Debug)]
@@ -57,11 +58,11 @@ where
 /// This design allows us to use `U256::ZERO`, rather than an Option, to indicate deletion for
 /// storage (which maps cleanly to how changesets are stored in the DB) while not requiring two
 /// different cursor implementations.
-pub trait HashedPostStateCursorValue: Copy {
+pub trait HashedPostStateCursorValue: Clone {
     /// The non-zero type returned by `into_option`.
     /// For `Option<Account>`, this is `Account`.
     /// For `U256`, this is `U256`.
-    type NonZero: Copy + std::fmt::Debug;
+    type NonZero: Clone + std::fmt::Debug;
 
     /// Returns `Some(&NonZero)` if the value is present, `None` if deleted.
     fn into_option(self) -> Option<Self::NonZero>;
@@ -96,12 +97,8 @@ where
     db_cursor_state: DbCursorState<V::NonZero>,
     /// Forward-only in-memory cursor over underlying V.
     post_state_cursor: ForwardInMemoryCursor<'a, B256, V>,
-    /// The last hashed key that was returned by the cursor.
-    /// De facto, this is a current cursor position.
-    last_key: Option<B256>,
-    #[cfg(debug_assertions)]
-    /// Tracks whether `seek` has been called.
-    seeked: bool,
+    /// The logical result and the request range covered by the cursor positions.
+    position: CursorPosition<B256>,
     /// Reference to the full post state.
     post_state: &'a HashedPostStateSorted,
 }
@@ -111,22 +108,13 @@ enum DbCursorState<V> {
     NeedsPosition,
     Positioned((B256, V)),
     Exhausted,
-    Wiped,
 }
 
 impl<V> DbCursorState<V> {
-    const fn new(cursor_wiped: bool) -> Self {
-        if cursor_wiped {
-            Self::Wiped
-        } else {
-            Self::NeedsPosition
-        }
-    }
-
     const fn entry(&self) -> Option<&(B256, V)> {
         match self {
             Self::Positioned(entry) => Some(entry),
-            Self::NeedsPosition | Self::Exhausted | Self::Wiped => None,
+            Self::NeedsPosition | Self::Exhausted => None,
         }
     }
 
@@ -149,9 +137,7 @@ where
             cursor,
             db_cursor_state: DbCursorState::NeedsPosition,
             post_state_cursor,
-            last_key: None,
-            #[cfg(debug_assertions)]
-            seeked: false,
+            position: CursorPosition::Unseeked,
             post_state,
         }
     }
@@ -168,29 +154,25 @@ where
         post_state: &'a HashedPostStateSorted,
         hashed_address: B256,
     ) -> Self {
-        let (post_state_cursor, cursor_wiped) =
-            Self::get_storage_overlay(post_state, hashed_address);
+        let post_state_cursor = Self::get_storage_overlay(post_state, hashed_address);
         Self {
             cursor,
-            db_cursor_state: DbCursorState::new(cursor_wiped),
+            db_cursor_state: DbCursorState::NeedsPosition,
             post_state_cursor,
-            last_key: None,
-            #[cfg(debug_assertions)]
-            seeked: false,
+            position: CursorPosition::Unseeked,
             post_state,
         }
     }
 
-    /// Returns the storage overlay for `hashed_address` and whether it was wiped.
+    /// Returns the storage overlay for `hashed_address`.
     fn get_storage_overlay(
         post_state: &'a HashedPostStateSorted,
         hashed_address: B256,
-    ) -> (ForwardInMemoryCursor<'a, B256, U256>, bool) {
+    ) -> ForwardInMemoryCursor<'a, B256, U256> {
         let post_state_storage = post_state.storages.get(&hashed_address);
-        let cursor_wiped = post_state_storage.is_some_and(|u| u.is_wiped());
         let storage_slots = post_state_storage.map(|u| u.storage_slots_ref()).unwrap_or(&[]);
 
-        (ForwardInMemoryCursor::new(storage_slots), cursor_wiped)
+        ForwardInMemoryCursor::new(storage_slots)
     }
 }
 
@@ -199,25 +181,12 @@ where
     C: HashedCursor<Value = V::NonZero>,
     V: HashedPostStateCursorValue,
 {
-    /// Returns a mutable reference to the underlying cursor if it's not wiped, None otherwise.
-    fn get_cursor_mut(&mut self) -> Option<&mut C> {
-        (!matches!(self.db_cursor_state, DbCursorState::Wiped)).then_some(&mut self.cursor)
-    }
-
-    /// Asserts that the next entry to be returned from the cursor is not previous to the last entry
-    /// returned.
-    fn set_last_key(&mut self, next_entry: &Option<(B256, V::NonZero)>) {
-        let next_key = next_entry.as_ref().map(|e| e.0);
-        debug_assert!(
-            self.last_key.is_none_or(|last| next_key.is_none_or(|next| next >= last)),
-            "Cannot return entry {:?} previous to the last returned entry at {:?}",
-            next_key,
-            self.last_key,
-        );
-        self.last_key = next_key;
+    const fn get_cursor_mut(&mut self) -> &mut C {
+        &mut self.cursor
     }
 
     /// Positions the DB cursor state using the underlying cursor when needed.
+    /// Errors invalidate both cursor positions so a later seek can safely retry.
     fn cursor_seek(&mut self, key: B256) -> Result<(), DatabaseError> {
         // Only seek if:
         // 1. We have a cursor entry and need to seek forward (entry.0 < key), OR
@@ -225,11 +194,11 @@ where
         let should_seek = match &self.db_cursor_state {
             DbCursorState::NeedsPosition => true,
             DbCursorState::Positioned((entry_key, _)) => entry_key < &key,
-            DbCursorState::Exhausted | DbCursorState::Wiped => false,
+            DbCursorState::Exhausted => false,
         };
 
         if should_seek {
-            let entry = self.get_cursor_mut().map(|c| c.seek(key)).transpose()?.flatten();
+            let entry = self.get_cursor_mut().seek(key).inspect_err(|_| self.reset())?;
             self.db_cursor_state.set_entry(entry);
         }
 
@@ -237,15 +206,13 @@ where
     }
 
     /// Advances the DB cursor state to the subsequent entry using the underlying cursor.
+    /// Errors invalidate both cursor positions so a later seek can safely retry.
     fn cursor_next(&mut self) -> Result<(), DatabaseError> {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.seeked);
-        }
+        debug_assert!(!matches!(self.position, CursorPosition::Unseeked));
 
         // Exhausted DB state is stable; only advance when the DB cursor is positioned at an entry.
         if matches!(self.db_cursor_state, DbCursorState::Positioned(_)) {
-            let entry = self.get_cursor_mut().map(|c| c.next()).transpose()?.flatten();
+            let entry = self.get_cursor_mut().next().inspect_err(|_| self.reset())?;
             self.db_cursor_state.set_entry(entry);
         }
 
@@ -260,7 +227,7 @@ where
     fn choose_next_entry(&mut self) -> Result<Option<(B256, V::NonZero)>, DatabaseError> {
         loop {
             let post_state_current =
-                self.post_state_cursor.current().copied().map(|(k, v)| (k, v.into_option()));
+                self.post_state_cursor.current().cloned().map(|(k, v)| (k, v.into_option()));
             let db_entry = self.db_cursor_state.entry();
 
             match (post_state_current, db_entry) {
@@ -289,7 +256,7 @@ where
                 // - mem_key > db_key
                 // - overlay is exhausted
                 // Return the db_entry. If DB is also exhausted then this returns None.
-                _ => return Ok(db_entry.copied()),
+                _ => return Ok(db_entry.cloned()),
             }
         }
     }
@@ -311,17 +278,18 @@ where
     /// The returned account key is memoized and the cursor remains positioned at that key until
     /// [`HashedCursor::seek`] or [`HashedCursor::next`] are called.
     fn seek(&mut self, key: B256) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
+        // A returned successor may be ahead of the request after scanning deleted entries.
+        // Rewind only when the request precedes the range those scans established.
+        if self.position.must_rewind(key) {
+            self.reset();
+        }
+        self.position.set_lower_bound(Bound::Included(key));
         let post_state_entry =
-            self.post_state_cursor.seek(&key).copied().map(|(k, v)| (k, v.into_option()));
+            self.post_state_cursor.seek(&key).cloned().map(|(k, v)| (k, v.into_option()));
 
         if let Some((mem_key, Some(value))) = post_state_entry &&
             mem_key == key
         {
-            #[cfg(debug_assertions)]
-            {
-                self.seeked = true;
-            }
-
             // An exact overlay hit is the first logical entry at or after `key`, so the DB cursor
             // can stay lazy until a later operation needs it.
             if matches!(&self.db_cursor_state, DbCursorState::Positioned((db_key, _)) if db_key < &key)
@@ -330,19 +298,14 @@ where
             }
 
             let entry = Some((key, value));
-            self.set_last_key(&entry);
+            self.position.set_key(entry.as_ref().map(|entry| entry.0));
             return Ok(entry)
         }
 
         self.cursor_seek(key)?;
 
-        #[cfg(debug_assertions)]
-        {
-            self.seeked = true;
-        }
-
         let entry = self.choose_next_entry()?;
-        self.set_last_key(&entry);
+        self.position.set_key(entry.as_ref().map(|entry| entry.0));
         Ok(entry)
     }
 
@@ -353,15 +316,18 @@ where
     ///
     /// NOTE: This function will not return any entry unless [`HashedCursor::seek`] has been called.
     fn next(&mut self) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(self.seeked, "Cursor must be seek'd before next is called");
-        }
+        debug_assert!(
+            !matches!(self.position, CursorPosition::Unseeked),
+            "Cursor must be seek'd before next is called",
+        );
 
-        // A `last_key` of `None` indicates that the cursor is exhausted.
-        let Some(last_key) = self.last_key else {
+        // A missing logical result leaves the reusable request bound unchanged.
+        let Some(last_key) = self.position.key() else {
             return Ok(None);
         };
+
+        // Consuming the current entry makes it unavailable to subsequent seeks at or below it.
+        self.position.set_lower_bound(Bound::Excluded(last_key));
 
         // If either cursor is currently pointing to the last entry which was returned then consume
         // that entry so that `choose_next_entry` is looking at the subsequent one.
@@ -382,22 +348,18 @@ where
         }
 
         let entry = self.choose_next_entry()?;
-        self.set_last_key(&entry);
+        self.position.set_key(entry.as_ref().map(|entry| entry.0));
         Ok(entry)
     }
 
     fn reset(&mut self) {
-        let Self { cursor, db_cursor_state, post_state_cursor, last_key, .. } = self;
+        let Self { cursor, db_cursor_state, post_state_cursor, position, .. } = self;
 
         cursor.reset();
         post_state_cursor.reset();
 
         *db_cursor_state = DbCursorState::NeedsPosition;
-        *last_key = None;
-        #[cfg(debug_assertions)]
-        {
-            self.seeked = false;
-        }
+        *position = CursorPosition::Unseeked;
     }
 }
 
@@ -412,31 +374,28 @@ where
     /// This function should be called before attempting to call [`HashedCursor::seek`] or
     /// [`HashedCursor::next`].
     fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
-        // Storage is not empty if it has non-zero slots.
-        if self.post_state_cursor.has_any(|(_, value)| !value.is_zero()) {
-            return Ok(false);
-        }
-
-        // If no non-zero slots in post state, check the database.
-        // Returns true if cursor is wiped.
-        self.get_cursor_mut().map_or(Ok(true), |c| c.is_storage_empty())
+        let is_empty = self.seek(B256::ZERO)?.is_none();
+        self.reset();
+        Ok(is_empty)
     }
 
     fn set_hashed_address(&mut self, hashed_address: B256) {
         self.reset();
         self.cursor.set_hashed_address(hashed_address);
-        let (post_state_cursor, cursor_wiped) =
+        let post_state_cursor =
             HashedPostStateCursor::<C, U256>::get_storage_overlay(self.post_state, hashed_address);
         self.post_state_cursor = post_state_cursor;
-        self.db_cursor_state = DbCursorState::new(cursor_wiped);
+        self.db_cursor_state = DbCursorState::NeedsPosition;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hashed_cursor::mock::MockHashedCursor;
-    use parking_lot::Mutex;
+    use crate::hashed_cursor::mock::{MockHashedCursor, MockHashedCursorFactory};
+    use alloy_primitives::map::B256Map;
+    use reth_concurrency::sync::parking_lot::Mutex;
+    use reth_trie_common::{HashedPostState, HashedStorage};
     use std::{collections::BTreeMap, sync::Arc};
 
     fn key(byte: u8) -> B256 {
@@ -444,13 +403,13 @@ mod tests {
     }
 
     fn storage_post_state(storage_slots: Vec<(B256, U256)>) -> HashedPostStateSorted {
-        let storage_sorted = reth_trie_common::HashedStorageSorted { storage_slots, wiped: false };
+        let storage_sorted = reth_trie_common::HashedStorageSorted { storage_slots };
         let mut storages = alloy_primitives::map::B256Map::default();
         storages.insert(B256::ZERO, storage_sorted);
         HashedPostStateSorted::new(Vec::new(), storages)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_seek_overlay_exact_hit_does_not_touch_db_until_next() {
         let db_nodes = vec![(key(0x02), U256::from(2)), (key(0x03), U256::from(3))];
         let post_state_nodes = vec![(key(0x02), U256::from(42))];
@@ -472,9 +431,9 @@ mod tests {
         assert!(!visited_keys.lock().is_empty(), "next should lazily position the DB cursor");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_seek_overlay_exact_hit_repositions_stale_db_on_next() {
-        let db_nodes = vec![(key(0x01), U256::from(1)), (key(0x03), U256::from(3))];
+        let db_nodes = vec![(key(0x01), U256::ONE), (key(0x03), U256::from(3))];
         let post_state_nodes = vec![(key(0x02), U256::from(2))];
 
         let db_nodes_map: BTreeMap<B256, U256> = db_nodes.into_iter().collect();
@@ -486,7 +445,7 @@ mod tests {
         let mut cursor = HashedPostStateCursor::new_storage(mock_cursor, &post_state, B256::ZERO);
 
         let result = cursor.seek(key(0x01)).unwrap();
-        assert_eq!(result, Some((key(0x01), U256::from(1))));
+        assert_eq!(result, Some((key(0x01), U256::ONE)));
         assert_eq!(visited_keys.lock().len(), 1);
 
         let result = cursor.seek(key(0x02)).unwrap();
@@ -497,7 +456,7 @@ mod tests {
         assert_eq!(result, Some((key(0x03), U256::from(3))));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_seek_overlay_exact_deletion_still_seeks_db() {
         let db_nodes = vec![(key(0x02), U256::from(2)), (key(0x03), U256::from(3))];
         let post_state_nodes = vec![(key(0x02), U256::ZERO)];
@@ -528,7 +487,7 @@ mod tests {
         ) -> Vec<(B256, V::NonZero)>
         where
             V: HashedPostStateCursorValue,
-            V::NonZero: Copy,
+            V::NonZero: Clone,
         {
             db_nodes
                 .into_iter()
@@ -587,135 +546,194 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(1000))]
-        /// Tests `HashedPostStateCursor` produces identical results to a pre-merged cursor
-        /// across 1000 random scenarios.
-        ///
-        /// For random DB entries and post-state changes, creates two cursors:
-        /// - Control: pre-merged data (expected behavior)
-        /// - Test: `HashedPostStateCursor` (lazy overlay)
-        ///
-        /// Executes random sequences of `next()` and `seek()` operations, asserting
-        /// both cursors return identical results.
-        #[test]
-        fn proptest_hashed_post_state_cursor(
+
+            /// Compares arbitrary cursor operations with the merged state and checks that
+            /// forward requests inside known gaps do not repeat database work.
+            #[reth_concurrency::test]
+            fn proptest_hashed_post_state_cursor(
                 db_nodes in sorted_db_nodes_strategy(),
                 post_state_nodes in sorted_post_state_nodes_strategy(),
-                op_choices in prop::collection::vec(any::<u8>(), 10..500),
+                operations in prop::collection::vec((0u8..3, any::<u8>()), 10..500),
             ) {
-                reth_tracing::init_test_tracing();
-                use tracing::debug;
-
-                debug!("Starting proptest!");
-
-                // Create the expected results by merging the two sorted vectors,
-                // properly handling deletions (ZERO values in post_state_nodes)
-                let expected_combined = merge_with_overlay(db_nodes.clone(), post_state_nodes.clone());
-
-                // Collect all keys for operation generation
-                let all_keys: Vec<B256> = expected_combined.iter().map(|(k, _)| *k).collect();
-
-                // Create a control cursor using the combined result with a mock cursor
-                let control_db_map: BTreeMap<B256, U256> = expected_combined.into_iter().collect();
-                let control_db_arc = Arc::new(control_db_map);
-                let control_visited_keys = Arc::new(Mutex::new(Vec::new()));
-                let mut control_cursor = MockHashedCursor::new(control_db_arc, control_visited_keys);
-
-                // Create the HashedPostStateCursor being tested
-                let db_nodes_map: BTreeMap<B256, U256> = db_nodes.into_iter().collect();
-                let db_nodes_arc = Arc::new(db_nodes_map);
-                let visited_keys = Arc::new(Mutex::new(Vec::new()));
-                let mock_cursor = MockHashedCursor::new(db_nodes_arc, visited_keys);
-
-                // Create a HashedPostStateSorted with the storage data
-                let hashed_address = B256::ZERO;
-                let storage_sorted = reth_trie_common::HashedStorageSorted {
-                    storage_slots: post_state_nodes,
-                    wiped: false,
-                };
-                let mut storages = alloy_primitives::map::B256Map::default();
-                storages.insert(hashed_address, storage_sorted);
-                let post_state = HashedPostStateSorted::new(Vec::new(), storages);
-
-                let mut test_cursor = HashedPostStateCursor::new_storage(mock_cursor, &post_state, hashed_address);
-
-                // Test: seek to the beginning first
-                let control_first = control_cursor.seek(B256::ZERO).unwrap();
-                let test_first = test_cursor.seek(B256::ZERO).unwrap();
-                debug!(
-                    control=?control_first.as_ref().map(|(k, _)| k),
-                    test=?test_first.as_ref().map(|(k, _)| k),
-                    "Initial seek returned",
+                let merged = merge_with_overlay::<U256>(db_nodes.clone(), post_state_nodes.clone())
+                    .into_iter().collect::<BTreeMap<_, _>>();
+                // Include deleted and absent keys, not just surviving keys returned by the cursor.
+                let seek_keys = db_nodes.iter().map(|(key, _)| *key)
+                    .chain(post_state_nodes.iter().map(|(key, _)| *key))
+                    .chain(operations.iter().map(|(_, byte)| B256::repeat_byte(*byte)))
+                    .sorted().dedup().collect::<Vec<_>>();
+                let visited = Arc::new(Mutex::new(Vec::new()));
+                let db = MockHashedCursor::new(
+                    Arc::new(db_nodes.into_iter().collect()), visited.clone(),
                 );
-                assert_eq!(control_first, test_first, "Initial seek mismatch");
-
-                // If both cursors returned None, nothing to test
-                if control_first.is_none() && test_first.is_none() {
-                    return Ok(());
+                let post_state = storage_post_state(post_state_nodes);
+                let mut cursor = HashedPostStateCursor::new_storage(db, &post_state, B256::ZERO);
+                let mut previous: Option<Option<B256>> = None;
+                for key in seek_keys {
+                    let visits = visited.lock().len();
+                    let actual = cursor.seek(key).unwrap();
+                    let expected = merged.range(key..).next().map(|(key, value)| (*key, *value));
+                    prop_assert_eq!(actual, expected);
+                    if previous.is_some_and(|successor| successor.is_none_or(|next| key <= next)) {
+                        prop_assert_eq!(visited.lock().len(), visits,
+                            "forward seek inside a known gap repeated DB work at {:?}", key);
+                    }
+                    previous = Some(expected.map(|(key, _)| key));
                 }
 
-                // Track the last key returned from the cursor
-                let mut last_returned_key = control_first.as_ref().map(|(k, _)| *k);
-
-                // Execute a sequence of random operations
-                for choice in op_choices {
-                    let op_type = choice % 2; // Only 2 operation types: next and seek
-
-                    match op_type {
-                        0 => {
-                            // Next operation
-                            let control_result = control_cursor.next().unwrap();
-                            let test_result = test_cursor.next().unwrap();
-                            debug!(
-                                control=?control_result.as_ref().map(|(k, _)| k),
-                                test=?test_result.as_ref().map(|(k, _)| k),
-                                "Next returned",
-                            );
-                            assert_eq!(control_result, test_result, "Next operation mismatch");
-
-                            last_returned_key = control_result.as_ref().map(|(k, _)| *k);
-
-                            // Stop if both cursors are exhausted
-                            if control_result.is_none() && test_result.is_none() {
-                                break;
-                            }
+                cursor.reset();
+                let mut expected = merged.first_key_value().map(|(key, value)| (*key, *value));
+                prop_assert_eq!(cursor.seek(B256::ZERO).unwrap(), expected);
+                for (operation, byte) in operations {
+                    let actual = if operation == 0 {
+                        expected = expected.and_then(|(key, _)| {
+                            merged.range((Bound::Excluded(key), Bound::Unbounded))
+                                .next().map(|(key, value)| (*key, *value))
+                        });
+                        cursor.next().unwrap()
+                    } else {
+                        if operation == 2 {
+                            cursor.reset();
                         }
-                        _ => {
-                            // Seek operation - choose a key >= last_returned_key
-                            if all_keys.is_empty() {
-                                continue;
-                            }
-
-                            let valid_keys: Vec<_> = all_keys
-                                .iter()
-                                .filter(|k| last_returned_key.is_none_or(|last| **k >= last))
-                                .collect();
-
-                            if valid_keys.is_empty() {
-                                continue;
-                            }
-
-                            let key = *valid_keys[(choice as usize / 2) % valid_keys.len()];
-
-                            let control_result = control_cursor.seek(key).unwrap();
-                            let test_result = test_cursor.seek(key).unwrap();
-                            debug!(
-                                control=?control_result.as_ref().map(|(k, _)| k),
-                                test=?test_result.as_ref().map(|(k, _)| k),
-                                ?key,
-                                "Seek returned",
-                            );
-                            assert_eq!(control_result, test_result, "Seek operation mismatch for key {:?}", key);
-
-                            last_returned_key = control_result.as_ref().map(|(k, _)| *k);
-
-                            // Stop if both cursors are exhausted
-                            if control_result.is_none() && test_result.is_none() {
-                                break;
-                            }
-                        }
-                    }
+                        let key = B256::repeat_byte(byte);
+                        expected = merged.range(key..).next().map(|(key, value)| (*key, *value));
+                        cursor.seek(key).unwrap()
+                    };
+                    prop_assert_eq!(actual, expected);
                 }
             }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn seeks_after_next_preserve_gaps_and_rewind_consumed_entries() {
+        let visited = Arc::new(Mutex::new(Vec::new()));
+        let db = MockHashedCursor::new(
+            Arc::new([1, 2, 3, 4, 7].into_iter().map(|byte| (key(byte), U256::ONE)).collect()),
+            visited.clone(),
+        );
+        let post_state = storage_post_state(vec![(key(2), U256::ZERO), (key(3), U256::ZERO)]);
+        let mut cursor = HashedPostStateCursor::new_storage(db, &post_state, B256::ZERO);
+        assert_eq!(cursor.seek(key(0)).unwrap(), Some((key(1), U256::ONE)));
+        assert_eq!(cursor.next().unwrap(), Some((key(4), U256::ONE)));
+        let operations = visited.lock().len();
+        assert_eq!(cursor.seek(key(2)).unwrap(), Some((key(4), U256::ONE)));
+        assert_eq!(visited.lock().len(), operations);
+        assert_eq!(cursor.seek(key(1)).unwrap(), Some((key(1), U256::ONE)));
+        assert_eq!(cursor.seek(key(4)).unwrap(), Some((key(4), U256::ONE)));
+        assert_eq!(cursor.next().unwrap(), Some((key(7), U256::ONE)));
+        assert_eq!(cursor.seek(key(5)).unwrap(), Some((key(7), U256::ONE)));
+        assert_eq!(cursor.next().unwrap(), None);
+        let operations = visited.lock().len();
+        assert_eq!(cursor.next().unwrap(), None);
+        assert_eq!(cursor.seek(key(8)).unwrap(), None);
+        assert_eq!(visited.lock().len(), operations);
+        assert_eq!(cursor.seek(key(7)).unwrap(), Some((key(7), U256::ONE)));
+    }
+
+    #[reth_concurrency::test]
+    fn storage_address_switch_resets_seek_range() {
+        let first = B256::ZERO;
+        let second = key(1);
+        let db = MockHashedCursorFactory::new(
+            BTreeMap::new(),
+            B256Map::from_iter([
+                (first, BTreeMap::from([(key(8), U256::ONE)])),
+                (second, BTreeMap::from([(key(1), U256::ONE), (key(2), U256::ONE)])),
+            ]),
+        );
+        let post_state = HashedPostState::default()
+            .with_storages([
+                (first, HashedStorage::from_iter([(key(8), U256::ZERO)])),
+                (second, HashedStorage::from_iter([(key(1), U256::ZERO)])),
+            ])
+            .into_sorted();
+        let mut cursor = HashedPostStateCursor::new_storage(
+            db.hashed_storage_cursor(first).unwrap(),
+            &post_state,
+            first,
+        );
+        assert_eq!(cursor.seek(key(8)).unwrap(), None);
+        cursor.set_hashed_address(second);
+        assert_eq!(cursor.seek(key(0)).unwrap(), Some((key(2), U256::ONE)));
+        cursor.set_hashed_address(first);
+        assert_eq!(cursor.seek(key(0)).unwrap(), None);
+    }
+
+    #[derive(Debug)]
+    struct FailingHashedCursor {
+        cursor: MockHashedCursor<U256>,
+        fail_seek: bool,
+        fail_next: bool,
+    }
+
+    impl HashedCursor for FailingHashedCursor {
+        type Value = U256;
+
+        fn seek(&mut self, key: B256) -> Result<Option<(B256, U256)>, DatabaseError> {
+            let entry = self.cursor.seek(key)?;
+            if self.fail_seek {
+                self.fail_seek = false;
+                return Err(DatabaseError::Decode);
+            }
+            Ok(entry)
+        }
+
+        fn next(&mut self) -> Result<Option<(B256, U256)>, DatabaseError> {
+            let entry = self.cursor.next()?;
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(DatabaseError::Decode);
+            }
+            Ok(entry)
+        }
+
+        fn reset(&mut self) {
+            self.cursor.reset();
+        }
+    }
+
+    impl HashedStorageCursor for FailingHashedCursor {
+        fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
+            self.cursor.is_storage_empty()
+        }
+
+        fn set_hashed_address(&mut self, hashed_address: B256) {
+            self.cursor.set_hashed_address(hashed_address);
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn cursor_errors_invalidate_reusable_positions() {
+        for operation in 0..3 {
+            let db = MockHashedCursor::new(
+                Arc::new([1, 2, 3].into_iter().map(|byte| (key(byte), U256::ONE)).collect()),
+                Default::default(),
+            );
+            let post_state = storage_post_state(vec![(key(2), U256::ZERO)]);
+            let mut cursor = HashedPostStateCursor::new_storage(
+                FailingHashedCursor {
+                    cursor: db,
+                    fail_seek: operation == 0,
+                    fail_next: operation != 0,
+                },
+                &post_state,
+                B256::ZERO,
+            );
+            let error = match operation {
+                0 => cursor.seek(key(1)),
+                1 => {
+                    assert_eq!(cursor.seek(key(1)).unwrap(), Some((key(1), U256::ONE)));
+                    cursor.next()
+                }
+                _ => cursor.seek(key(2)),
+            };
+            assert!(matches!(error, Err(DatabaseError::Decode)));
+            assert_eq!(cursor.position, CursorPosition::Unseeked);
+            assert!(matches!(cursor.db_cursor_state, DbCursorState::NeedsPosition));
+            assert_eq!(cursor.seek(key(2)).unwrap(), Some((key(3), U256::ONE)));
+            assert_eq!(cursor.seek(key(1)).unwrap(), Some((key(1), U256::ONE)));
+            assert_eq!(cursor.next().unwrap(), Some((key(3), U256::ONE)));
         }
     }
 }

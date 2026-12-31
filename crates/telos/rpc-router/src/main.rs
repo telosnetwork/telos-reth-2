@@ -1,10 +1,13 @@
 //! Loopback HTTP entrypoint for the Telos retained-history JSON-RPC router.
 
+// The HTTP connection service nests tower and Hyper futures inside the Tokio task.
+#![recursion_limit = "256"]
+
 use clap::Parser;
 use http::{header::CONTENT_TYPE, Method, Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::BodyExt;
-use jsonrpsee_server::{serve, HttpBody};
+use jsonrpsee_server::{serve_with_graceful_shutdown, HttpBody};
 use serde_json::{json, Value};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use telos_rpc_router::{readiness, BackendConfig, ReadinessConfig, RouterConfig, RpcRouter};
@@ -30,6 +33,9 @@ struct Command {
     /// Retained-history incumbent JSON-RPC URL.
     #[arg(long, env = "TELOS_RPC_ROUTER_ARCHIVE_URL")]
     archive_url: Url,
+    /// Optional incumbent RPC for native forwarding while the archive simulates live calls.
+    #[arg(long, env = "TELOS_RPC_ROUTER_COMPATIBILITY_FORWARDER_URL")]
+    compatibility_forwarder_url: Option<Url>,
     /// First block available from the sparse live database.
     #[arg(long, env = "TELOS_RPC_ROUTER_LIVE_HISTORY_START")]
     live_history_start: u64,
@@ -137,6 +143,12 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         BackendConfig { name: "live", url: command.live_url },
         BackendConfig { name: "archive", url: command.archive_url },
     )?;
+    let router = match command.compatibility_forwarder_url {
+        Some(url) => {
+            router.with_legacy_rpc_compatibility(BackendConfig { name: "forwarder", url })?
+        }
+        None => router,
+    };
     let state = State {
         router,
         chain_id: command.chain_id,
@@ -174,7 +186,9 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         });
         tokio::spawn(async move {
             let _connection_permit = connection_permit;
-            if let Err(error) = serve(stream, service).await {
+            if let Err(error) =
+                serve_with_graceful_shutdown(stream, service, std::future::pending()).await
+            {
                 warn!(%error, "HTTP connection failed");
             }
         });

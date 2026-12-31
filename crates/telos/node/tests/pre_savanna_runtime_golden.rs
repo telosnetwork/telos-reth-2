@@ -1,29 +1,34 @@
 //! Executes an authenticated pre-Savanna mainnet block through the production Telos EVM path.
 
-use alloy_consensus::{proofs::calculate_transaction_root, BlockBody, Header, TxType};
+use alloy_consensus::{
+    proofs::{calculate_receipt_root, calculate_transaction_root},
+    BlockBody, Header, TxReceipt, TxType,
+};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{hex, keccak256, Address, Bloom, Bytes, B256, U256};
-use reth_ethereum_primitives::{calculate_receipt_root_no_memo, Block, TransactionSigned};
-use reth_evm::{block::BlockExecutor, ConfigureEvm, ExecutionReconciliation};
+use alloy_rpc_types_engine::{ExecutionData, ExecutionPayloadSidecar, ExecutionPayloadV1};
+use evm2::evm::{AccountInfo, InMemoryDB};
+use reth_ethereum_primitives::{Block, TransactionSigned};
+use reth_evm::{
+    BlockExecutor, BlockExecutorFactory, ConfigureEngineEvm, ConfigureEvm, ConvertTx,
+    ExecutableTxTuple,
+};
 use reth_node_telos::{
     chainspec::TELOS_MAINNET,
     evm::TelosEvmConfig,
-    execution::TelosTxEnv,
     sidecar::{
         InMemoryTelosSidecarStore, TelosChainIdentity, TelosExecutionAnchor, TelosExecutionSidecar,
         TelosSidecarStore, TELOS_EXECUTION_ANCHOR_VERSION,
     },
 };
 use reth_primitives_traits::{Block as _, RecoveredBlock, SignerRecoverable};
-use reth_telos_rpc_engine_api::structs::{
-    TelosAccountTableRow, TelosEngineApiExtraFields, TelosExecutionChange,
-    TelosExecutionMetadataV3, TelosExtraFieldReceipt, TelosReceiptType,
-    TELOS_EXECUTION_METADATA_VERSION,
-};
-use revm::{
-    database::{CacheDB, EmptyDB, State},
-    state::AccountInfo,
-    Database,
+use reth_telos_rpc_engine_api::{
+    payload::TelosExecutionData,
+    structs::{
+        TelosAccountTableRow, TelosEngineApiExtraFields, TelosExecutionChange,
+        TelosExecutionMetadataV3, TelosExtraFieldReceipt, TelosReceiptType,
+        TELOS_EXECUTION_METADATA_VERSION,
+    },
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -154,6 +159,12 @@ fn authenticated_pre_savanna_block_executes_with_exact_receipts_and_post_state()
         receipts: Some(expected_receipts),
         ..Default::default()
     };
+    let mut payload = ExecutionPayloadV1::from_block_unchecked(block_hash, &block.clone_block());
+    payload.base_fee_per_gas = u256_at(context, "/execution_base_fee");
+    let payload = TelosExecutionData::new(
+        ExecutionData { payload: payload.into(), sidecar: ExecutionPayloadSidecar::none() },
+        fields.clone(),
+    );
     let sidecar = TelosExecutionSidecar::new(
         chain,
         evm_block,
@@ -170,37 +181,49 @@ fn authenticated_pre_savanna_block_executes_with_exact_receipts_and_post_state()
     store.mark_accepted(block_hash, sidecar.digest()).unwrap();
 
     let config = TelosEvmConfig::new(TELOS_MAINNET.clone(), store, anchor);
+    let schedule = config.context_for_block(&block).unwrap().schedule;
     for boundary in 0..2 {
-        let mut tx_env = TelosTxEnv::default();
-        config.apply_rpc_transaction_context(&block, boundary, false, &mut tx_env).unwrap();
-        assert_eq!(tx_env.fixed_gas_price(), u128::try_from(starting_gas_price).ok());
-        assert_eq!(tx_env.revision(), Some(starting_revision));
+        let tx_context = schedule.context_for_boundary(boundary).unwrap();
+        assert_eq!(tx_context.fixed_gas_price, u128::try_from(starting_gas_price).unwrap());
+        assert_eq!(tx_context.revision, starting_revision);
     }
-    let mut child_tx_env = TelosTxEnv::default();
-    config.apply_rpc_transaction_context(&block, 2, false, &mut child_tx_env).unwrap();
+    let child_context = schedule.child_context();
     assert_eq!(
-        child_tx_env.fixed_gas_price(),
-        u128::try_from(u256_at(context, "/child_fixed_gas_price")).ok()
+        child_context.fixed_gas_price,
+        u128::try_from(u256_at(context, "/child_fixed_gas_price")).unwrap()
     );
-    assert_eq!(child_tx_env.revision(), Some(u64_at(context, "/child_revision")));
+    assert_eq!(child_context.revision, u64_at(context, "/child_revision"));
 
-    let mut database = CacheDB::<EmptyDB>::default();
+    let mut database = InMemoryDB::default();
     for row in account_rows(&fixture, "/evidence/pre_state") {
         database.insert_account_info(
-            row.address,
+            &row.address,
             AccountInfo { balance: row.balance, nonce: row.nonce, ..Default::default() },
         );
     }
-    let mut state = State::builder().with_database(database).with_bundle_update().build();
     let recovered = RecoveredBlock::new_sealed(block, vec![Address::ZERO, Address::ZERO]);
 
-    let mut executor = config.executor_for_block(&mut state, recovered.sealed_block()).unwrap();
+    let env = config.evm_env_for_payload(&payload).unwrap();
+    let ctx = config.context_for_payload(&payload).unwrap();
+    let factory = config.block_executor_factory();
+    let evm = factory.evm_with_env(database.clone(), env);
+    let mut engine_executor = factory.create_executor(evm, ctx);
+    engine_executor.apply_pre_execution_changes().unwrap();
+    let (transactions, convert) = config.tx_iterator_for_payload(&payload).unwrap().into_parts();
+    for raw in transactions {
+        engine_executor.execute_transaction(convert.convert(raw).unwrap()).unwrap();
+    }
+    let engine_output = engine_executor.finish().unwrap();
+
+    let mut executor = config.executor_for_block(database, recovered.sealed_block()).unwrap();
     executor.apply_pre_execution_changes().unwrap();
     for transaction in recovered.transactions_recovered() {
         executor.execute_transaction(transaction).unwrap();
     }
-    let (evm, mut result) = executor.finish().unwrap();
-    drop(evm);
+    let output = executor.finish().unwrap();
+    assert_eq!(output.result, engine_output.result);
+    assert_eq!(output.state, engine_output.state);
+    let result = &output.result;
 
     assert_eq!(result.gas_used, quantity_u64_at(block_evidence, "/gas_used"));
     assert_eq!(result.receipts.len(), 2);
@@ -211,21 +234,23 @@ fn authenticated_pre_savanna_block_executes_with_exact_receipts_and_post_state()
         assert!(actual.logs.is_empty());
     }
     assert_eq!(
-        calculate_receipt_root_no_memo(&result.receipts),
+        calculate_receipt_root(
+            &result.receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>()
+        ),
         recovered.sealed_block().header().receipts_root
     );
 
-    let reconciliation = config
-        .reconcile_block_execution(recovered.sealed_block(), &mut state, &mut result)
-        .unwrap();
-    assert_eq!(reconciliation, ExecutionReconciliation::Unchanged);
     for expected in post_state {
-        let actual = state.basic(expected.address).unwrap().expect("expected account");
+        let actual = output
+            .state
+            .account(&expected.address)
+            .and_then(|account| account.info.as_ref())
+            .expect("expected account");
         assert_eq!(actual.balance, expected.balance, "{} balance", expected.address);
         assert_eq!(actual.nonce, expected.nonce, "{} nonce", expected.address);
         assert_eq!(actual.code_hash, keccak256([]), "{} code hash", expected.address);
     }
-    assert!(state.basic(Address::ZERO).unwrap().is_none());
+    assert!(output.state.account(&Address::ZERO).is_none());
 }
 
 fn account_rows(fixture: &Value, pointer: &str) -> Vec<TelosAccountTableRow> {

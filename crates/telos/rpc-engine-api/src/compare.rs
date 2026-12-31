@@ -1,6 +1,11 @@
 use crate::structs::{TelosAccountTableRow, TelosEngineApiExtraFields};
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use evm2::{
+    block::bundle_state::BundleState,
+    evm::{DynDatabase, PendingState, State as Evm2State},
+};
+#[cfg(test)]
 use revm::{
     database::State,
     primitives::AddressMap,
@@ -9,7 +14,6 @@ use revm::{
 };
 use std::collections::HashSet;
 use thiserror::Error;
-use tracing::debug;
 
 /// Summary of explicit native Telos effects applied after local execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,14 +88,108 @@ pub enum ReconciliationError {
 /// before invoking this function. The only state applied here is the documented nonce-one
 /// materialization for a terminal native `create` event. Every provider error or mismatch aborts
 /// before that native effect is committed.
-pub fn reconcile_state_diffs<DB>(
-    revm_db: &mut State<DB>,
+pub fn reconcile_evm2_state_diffs(
+    state: &mut Evm2State<'_>,
+    bundle: &BundleState,
     fields: &TelosEngineApiExtraFields,
-) -> Result<ReconciliationReport, ReconciliationError>
-where
-    DB: Database,
-    DB::Error: std::fmt::Display,
-{
+) -> Result<PendingState, ReconciliationError> {
+    let local_changes = bundle.state().iter().map(|(&address, account)| {
+        (
+            address,
+            account.info.as_ref().map(AccountInfoView::from),
+            account.original_info.as_ref().map(AccountInfoView::from),
+            account.was_destroyed(),
+            account
+                .storage
+                .iter()
+                .map(|(&key, slot)| (key, slot.original_value(), slot.present_value()))
+                .collect(),
+        )
+    });
+    let creates = validate_state_diffs(state, fields, local_changes)?;
+    let mut pending = PendingState::default();
+    for address in creates {
+        pending.insert_account(
+            address,
+            None,
+            Some(evm2::evm::AccountInfo::default().with_nonce(1)),
+        );
+    }
+    Ok(pending)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountInfoView {
+    balance: U256,
+    nonce: u64,
+    code_hash: B256,
+}
+
+impl From<&evm2::evm::AccountInfo> for AccountInfoView {
+    fn from(info: &evm2::evm::AccountInfo) -> Self {
+        Self { balance: info.balance, nonce: info.nonce, code_hash: info.code_hash }
+    }
+}
+
+#[cfg(test)]
+impl From<&AccountInfo> for AccountInfoView {
+    fn from(info: &AccountInfo) -> Self {
+        Self { balance: info.balance, nonce: info.nonce, code_hash: info.code_hash }
+    }
+}
+
+trait StateReader {
+    fn account(
+        &mut self,
+        address: Address,
+    ) -> Result<Option<AccountInfoView>, impl std::fmt::Display>;
+    fn bytecode(&mut self, hash: B256) -> Result<Bytes, impl std::fmt::Display>;
+    fn slot(&mut self, address: Address, key: U256) -> Result<U256, impl std::fmt::Display>;
+}
+
+impl StateReader for Evm2State<'_> {
+    fn account(
+        &mut self,
+        address: Address,
+    ) -> Result<Option<AccountInfoView>, impl std::fmt::Display> {
+        self.account_info_untracked(&address).map(|info| info.as_ref().map(Into::into))
+    }
+
+    fn bytecode(&mut self, hash: B256) -> Result<Bytes, impl std::fmt::Display> {
+        self.overlay_db_mut().get_code_by_hash(&hash).map(|code| code.original_bytes())
+    }
+
+    fn slot(&mut self, address: Address, key: U256) -> Result<U256, impl std::fmt::Display> {
+        self.storage_slot_untracked(&address, &key)
+    }
+}
+
+#[cfg(test)]
+impl<DB: Database> StateReader for State<DB> {
+    fn account(
+        &mut self,
+        address: Address,
+    ) -> Result<Option<AccountInfoView>, impl std::fmt::Display> {
+        self.basic(address).map(|info| info.as_ref().map(Into::into))
+    }
+
+    fn bytecode(&mut self, hash: B256) -> Result<Bytes, impl std::fmt::Display> {
+        self.code_by_hash(hash).map(|code| code.original_bytes())
+    }
+
+    fn slot(&mut self, address: Address, key: U256) -> Result<U256, impl std::fmt::Display> {
+        self.storage(address, key)
+    }
+}
+
+type LocalChange =
+    (Address, Option<AccountInfoView>, Option<AccountInfoView>, bool, Vec<(U256, U256, U256)>);
+
+fn validate_state_diffs(
+    state: &mut impl StateReader,
+    fields: &TelosEngineApiExtraFields,
+    local_changes: impl IntoIterator<Item = LocalChange>,
+) -> Result<HashSet<Address>, ReconciliationError> {
     let account_rows = fields
         .statediffs_account
         .as_ref()
@@ -123,59 +221,33 @@ where
     // Native table deltas are the complete block state transition. Local changes absent from those
     // deltas are execution divergence and must invalidate the block rather than being hidden by an
     // overlay. A create event is the sole account-only exception and has one exact permitted shape.
-    let local_changes = revm_db
-        .transition_state
-        .as_ref()
-        .map(|state| {
-            state
-                .transitions
-                .iter()
-                .map(|(address, transition)| {
-                    (
-                        *address,
-                        transition.info.clone(),
-                        transition.previous_info.clone(),
-                        transition.storage_was_destroyed,
-                        transition
-                            .storage
-                            .iter()
-                            .map(|(key, slot)| (*key, slot.original_value(), slot.present_value()))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
     let mut validated_event_only_creates = HashSet::new();
-    for (address, current, previous, storage_was_destroyed, storage) in &local_changes {
-        if *storage_was_destroyed && !removed_accounts.contains(address) {
-            return Err(ReconciliationError::UnexpectedStorageWipe(*address))
+    for (address, current, previous, storage_was_destroyed, storage) in local_changes {
+        if storage_was_destroyed && !removed_accounts.contains(&address) {
+            return Err(ReconciliationError::UnexpectedStorageWipe(address))
         }
-        if current != previous && !authoritative_accounts.contains(address) {
-            if create_addresses.contains(address) &&
+        if current != previous && !authoritative_accounts.contains(&address) {
+            if create_addresses.contains(&address) &&
                 previous.is_none() &&
                 is_native_created_account(current.as_ref())
             {
-                validated_event_only_creates.insert(*address);
+                validated_event_only_creates.insert(address);
             } else {
-                return Err(ReconciliationError::UnexpectedAccountChange(*address))
+                return Err(ReconciliationError::UnexpectedAccountChange(address))
             }
         }
         for (key, original, present) in storage {
             if original != present &&
-                !authoritative_storage.contains(&(*address, *key)) &&
-                !removed_accounts.contains(address)
+                !authoritative_storage.contains(&(address, key)) &&
+                !removed_accounts.contains(&address)
             {
-                return Err(ReconciliationError::UnexpectedStorageChange {
-                    address: *address,
-                    key: *key,
-                })
+                return Err(ReconciliationError::UnexpectedStorageChange { address, key })
             }
         }
     }
 
     for row in account_rows {
-        let current = revm_db.basic(row.address).map_err(|err| ReconciliationError::Database {
+        let current = state.account(row.address).map_err(|err| ReconciliationError::Database {
             operation: "account",
             message: err.to_string(),
         })?;
@@ -189,7 +261,7 @@ where
         } else if pending_native_create {
             true
         } else {
-            account_matches(revm_db, current, row)?
+            account_matches(state, current, row)?
         };
         if !matches {
             return Err(ReconciliationError::AccountMismatch(row.address))
@@ -197,7 +269,7 @@ where
     }
 
     for row in storage_rows {
-        let current = revm_db.storage(row.address, row.key).map_err(|err| {
+        let current = state.slot(row.address, row.key).map_err(|err| {
             ReconciliationError::Database { operation: "storage", message: err.to_string() }
         })?;
         // A SHIP removal is a tombstone carrying the value before deletion. Local execution can
@@ -220,7 +292,7 @@ where
 
     let mut creates_to_apply = HashSet::new();
     for address in create_addresses {
-        let current = revm_db.basic(address).map_err(|err| ReconciliationError::Database {
+        let current = state.account(address).map_err(|err| ReconciliationError::Database {
             operation: "create account validation",
             message: err.to_string(),
         })?;
@@ -247,21 +319,50 @@ where
         }
     }
 
-    let report = ReconciliationReport { accounts: creates_to_apply.len(), storage_slots: 0 };
-    if !creates_to_apply.is_empty() {
-        revm_db.commit(AddressMap::from_iter(
-            creates_to_apply.into_iter().map(|address| (address, native_created_account())),
-        ));
-    }
-    debug!(
-        target: "telos::state",
-        accounts = report.accounts,
-        storage_slots = report.storage_slots,
-        "validated Telos state diffs and applied explicit native effects"
-    );
+    Ok(creates_to_apply)
+}
+
+#[cfg(test)]
+fn reconcile_state_diffs<DB>(
+    revm_db: &mut State<DB>,
+    fields: &TelosEngineApiExtraFields,
+) -> Result<ReconciliationReport, ReconciliationError>
+where
+    DB: Database,
+    DB::Error: std::fmt::Display,
+{
+    let local_changes = revm_db
+        .transition_state
+        .as_ref()
+        .map(|state| {
+            state
+                .transitions
+                .iter()
+                .map(|(address, transition)| {
+                    (
+                        *address,
+                        transition.info.as_ref().map(Into::into),
+                        transition.previous_info.as_ref().map(Into::into),
+                        transition.storage_was_destroyed,
+                        transition
+                            .storage
+                            .iter()
+                            .map(|(key, slot)| (*key, slot.original_value(), slot.present_value()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let creates = validate_state_diffs(revm_db, fields, local_changes)?;
+    let report = ReconciliationReport { accounts: creates.len(), storage_slots: 0 };
+    revm_db.commit(AddressMap::from_iter(
+        creates.into_iter().map(|address| (address, native_created_account())),
+    ));
     Ok(report)
 }
 
+#[cfg(test)]
 /// Ensures an address allocated by the native `create` action is visible to the next EVM
 /// transaction with the nonce semantics expected by the Telos contract.
 pub fn prepare_created_account<DB>(
@@ -284,29 +385,23 @@ where
     Ok(true)
 }
 
-fn account_matches<DB: Database>(
-    revm_db: &mut State<DB>,
-    info: Option<AccountInfo>,
+fn account_matches(
+    state: &mut impl StateReader,
+    info: Option<AccountInfoView>,
     row: &TelosAccountTableRow,
-) -> Result<bool, ReconciliationError>
-where
-    DB::Error: std::fmt::Display,
-{
+) -> Result<bool, ReconciliationError> {
     let expected_hash = code_hash(&row.code);
     let Some(info) = info else { return Ok(is_empty_row(row)) };
     if info.balance != row.balance || info.nonce != row.nonce || info.code_hash != expected_hash {
         return Ok(false)
     }
-    let code = match info.code {
-        Some(code) => code.original_bytes(),
-        None if info.code_hash == KECCAK_EMPTY => Bytes::new(),
-        None => revm_db
-            .code_by_hash(info.code_hash)
-            .map_err(|err| ReconciliationError::Database {
-                operation: "account bytecode",
-                message: err.to_string(),
-            })?
-            .original_bytes(),
+    let code = if info.code_hash == KECCAK_EMPTY {
+        Bytes::new()
+    } else {
+        state.bytecode(info.code_hash).map_err(|err| ReconciliationError::Database {
+            operation: "account bytecode",
+            message: err.to_string(),
+        })?
     };
     Ok(code == row.code)
 }
@@ -323,12 +418,9 @@ fn code_hash(code: &Bytes) -> B256 {
     }
 }
 
-fn is_native_created_account(info: Option<&AccountInfo>) -> bool {
+fn is_native_created_account(info: Option<&AccountInfoView>) -> bool {
     info.is_some_and(|info| {
-        info.balance == U256::ZERO &&
-            info.nonce == 1 &&
-            info.code_hash == KECCAK_EMPTY &&
-            info.code.as_ref().is_none_or(|code| code.original_bytes().is_empty())
+        info.balance == U256::ZERO && info.nonce == 1 && info.code_hash == KECCAK_EMPTY
     })
 }
 
@@ -336,6 +428,7 @@ fn is_native_created_row(row: &TelosAccountTableRow) -> bool {
     !row.removed && row.balance == U256::ZERO && row.nonce == 1 && row.code.is_empty()
 }
 
+#[cfg(test)]
 fn native_created_account() -> Account {
     let mut account = Account::new_not_existing(TransactionId::ZERO);
     account.info.nonce = 1;

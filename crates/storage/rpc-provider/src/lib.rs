@@ -25,19 +25,21 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use alloy_consensus::{constants::KECCAK_EMPTY, transaction::TransactionMeta, BlockHeader};
-use alloy_eips::{BlockHashOrNumber, BlockNumberOrTag};
+use alloy_eips::BlockHashOrNumber;
 use alloy_network::{primitives::HeaderResponse, BlockResponse};
 use alloy_primitives::{Address, BlockHash, BlockNumber, StorageKey, TxHash, TxNumber, B256, U256};
 use alloy_provider::{ext::DebugApi, network::Network, Provider};
-use alloy_rpc_types::{AccountInfo, BlockId};
-use alloy_rpc_types_engine::ForkchoiceState;
+use alloy_rpc_types::BlockId;
+use alloy_rpc_types_eth::AccountInfo;
 use dashmap::DashMap;
+use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider};
 use reth_db_api::{
     mock::{DatabaseMock, TxMock},
     models::StoredBlockBodyIndices,
 };
 use reth_errors::{ProviderError, ProviderResult};
+use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_node_types::{
     Block, BlockBody, BlockTy, HeaderTy, NodeTypes, PrimitivesTy, ReceiptTy, TxTy,
 };
@@ -54,12 +56,10 @@ use reth_prune_types::{PruneCheckpoint, PruneSegment};
 pub mod rpc_response;
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_storage_api::{
-    BlockBodyIndicesProvider, BlockReaderIdExt, BlockSource, DBProvider, NodePrimitivesProvider,
-    ReceiptProviderIdExt, StatsReader,
+    BlockBodyIndicesProvider, BlockReaderIdExt, BlockSource, DBProvider, DbTxProvider,
+    NodePrimitivesProvider, ReceiptProviderIdExt, StatsReader,
 };
-use reth_trie::{
-    updates::TrieUpdates, AccountProof, HashedPostState, KeccakKeyHasher, MultiProof, TrieInput,
-};
+use reth_trie::{updates::TrieUpdates, AccountProof, HashedPostState, KeccakKeyHasher};
 pub use rpc_response::{EthRpcConverter, RpcResponseConverter};
 use std::{
     collections::BTreeMap,
@@ -68,7 +68,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{runtime::Handle, sync::broadcast};
-use tracing::{trace, warn};
+use tracing::trace;
 
 /// Configuration for `RpcBlockchainProvider`
 #[derive(Debug, Clone)]
@@ -304,7 +304,7 @@ where
         self.block_on_async(async {
             let block = self
                 .provider
-                .get_block(BlockId::Number(BlockNumberOrTag::Latest))
+                .get_block(BlockId::latest())
                 .await
                 .map_err(ProviderError::other)?
                 .ok_or(ProviderError::HeaderNotFound(0.into()))?;
@@ -493,13 +493,13 @@ where
         Ok(Some(block))
     }
 
-    fn pending_block(&self) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
+    fn pending_block(&self) -> ProviderResult<Option<Arc<RecoveredBlock<Self::Block>>>> {
         Err(ProviderError::UnsupportedProvider)
     }
 
     fn pending_block_and_receipts(
         &self,
-    ) -> ProviderResult<Option<(RecoveredBlock<Self::Block>, Vec<Self::Receipt>)>> {
+    ) -> ProviderResult<Option<RecoveredBlockAndExecutionOutput<Self::Block, Self::Receipt>>> {
         Err(ProviderError::UnsupportedProvider)
     }
 
@@ -737,8 +737,18 @@ where
     N: Network,
     Node: NodeTypes,
 {
+    type Primitives = PrimitivesTy<Node>;
+
     fn latest(&self) -> Result<StateProviderBox, ProviderError> {
         Ok(Box::new(self.create_state_provider(self.best_block_number()?.into())))
+    }
+
+    fn state_with_block_appended(
+        &self,
+        _parent_hash: BlockHash,
+        _block: ExecutedBlock<PrimitivesTy<Node>>,
+    ) -> ProviderResult<StateProviderBox> {
+        Err(ProviderError::UnsupportedProvider)
     }
 
     fn state_by_block_id(&self, block_id: BlockId) -> Result<StateProviderBox, ProviderError> {
@@ -842,25 +852,8 @@ where
     N: Network,
     Node: NodeTypes,
 {
-    type Header = alloy_consensus::Header;
-    fn on_forkchoice_update_received(&self, _update: &ForkchoiceState) {
-        // No-op for RPC provider
-    }
-
     fn last_received_update_timestamp(&self) -> Option<std::time::Instant> {
         None
-    }
-
-    fn set_canonical_head(&self, _header: SealedHeader<Self::Header>) {
-        // No-op for RPC provider
-    }
-
-    fn set_safe(&self, _header: SealedHeader<Self::Header>) {
-        // No-op for RPC provider
-    }
-
-    fn set_finalized(&self, _header: SealedHeader<Self::Header>) {
-        // No-op for RPC provider
     }
 }
 
@@ -879,6 +872,8 @@ where
     N: Network,
     Node: NodeTypes,
 {
+    type Primitives = PrimitivesTy<Node>;
+
     fn subscribe_to_canonical_state(&self) -> CanonStateNotifications<PrimitivesTy<Node>> {
         trace!(target: "alloy-provider", "Subscribing to canonical state notifications");
         self.canon_state_notification.subscribe()
@@ -1017,11 +1012,19 @@ impl<P: Clone, Node: NodeTypes, N> RpcBlockchainStateProvider<P, Node, N> {
     }
 
     /// Get account information from RPC
+    #[allow(clippy::needless_update)]
     fn get_account(&self, address: Address) -> Result<Option<Account>, ProviderError>
     where
         P: Provider<N> + Clone + 'static,
         N: Network,
     {
+        // Only `eth_getAccountInfo` returns account extensions.
+        if Account::EXTENSIONS_ENABLED && !self.reth_rpc_support {
+            return Err(ProviderError::other(std::io::Error::other(
+                "account extensions require an eth_getAccountInfo endpoint (reth_rpc_support)",
+            )));
+        }
+
         let account_info = self.block_on_async(async {
             // Get account info in a single RPC call using `eth_getAccountInfo`
             if self.reth_rpc_support {
@@ -1043,6 +1046,7 @@ impl<P: Clone, Node: NodeTypes, N> RpcBlockchainStateProvider<P, Node, N> {
                 balance: balance.map_err(ProviderError::other)?,
                 nonce: nonce.map_err(ProviderError::other)?,
                 code: code.map_err(ProviderError::other)?,
+                ..Default::default()
             };
 
             let code_hash = account_info.code_hash();
@@ -1054,19 +1058,17 @@ impl<P: Clone, Node: NodeTypes, N> RpcBlockchainStateProvider<P, Node, N> {
             Ok(account_info)
         })?;
 
-        // Only return account if it exists (has balance, nonce, or code)
-        if account_info.balance.is_zero() && account_info.nonce == 0 && account_info.code.is_empty()
-        {
+        // Only return accounts that exist.
+        if account_info.is_empty() {
             Ok(None)
         } else {
             let bytecode_hash =
                 if account_info.code.is_empty() { None } else { Some(account_info.code_hash()) };
 
-            Ok(Some(Account {
-                balance: account_info.balance,
-                nonce: account_info.nonce,
-                bytecode_hash,
-            }))
+            let account = Account::new(account_info.nonce, account_info.balance, bytecode_hash);
+            #[cfg(feature = "account-ext")]
+            let account = account.with_extension(account_info.extension);
+            Ok(Some(account))
         }
     }
 }
@@ -1169,11 +1171,6 @@ where
         self.state_root_with_updates(hashed_state).map(|(root, _)| root)
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> Result<B256, ProviderError> {
-        warn!("state_root_from_nodes is not implemented and will return zero");
-        Ok(B256::ZERO)
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
@@ -1192,14 +1189,6 @@ where
                 .await
                 .map_err(ProviderError::other)
         })
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
-    ) -> Result<(B256, TrieUpdates), ProviderError> {
-        warn!("state_root_from_nodes_with_updates is not implemented and will return zero");
-        Ok((B256::ZERO, TrieUpdates::default()))
     }
 }
 
@@ -1225,13 +1214,6 @@ where
         }
 
         Ok(results)
-    }
-
-    fn changed_storages_with_range(
-        &self,
-        _range: RangeInclusive<BlockNumber>,
-    ) -> Result<BTreeMap<Address, std::collections::BTreeSet<StorageKey>>, ProviderError> {
-        Ok(BTreeMap::new())
     }
 
     fn changed_storages_and_blocks_with_range(
@@ -1282,26 +1264,20 @@ where
     N: Network,
     Node: NodeTypes,
 {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> Result<AccountProof, ProviderError> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> Result<AccountProof, ProviderError> {
         Err(ProviderError::UnsupportedProvider)
     }
 
-    fn multiproof(
+    fn multiproof_v2(
         &self,
-        _input: TrieInput,
-        _targets: reth_trie::MultiProofTargets,
-    ) -> Result<MultiProof, ProviderError> {
+        _targets: reth_trie::MultiProofTargetsV2,
+        _requires_masks: bool,
+    ) -> Result<reth_trie::DecodedMultiProofV2, ProviderError> {
         Err(ProviderError::UnsupportedProvider)
     }
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> Result<Vec<alloy_primitives::Bytes>, ProviderError> {
@@ -1316,8 +1292,18 @@ where
     N: Network,
     Node: NodeTypes,
 {
-    fn hashed_post_state(&self, bundle_state: &revm::database::BundleState) -> HashedPostState {
-        HashedPostState::from_bundle_state::<KeccakKeyHasher>(bundle_state.state())
+    fn hashed_post_state(
+        &self,
+        bundle_state: &reth_trie::bundle_state::BundleState,
+    ) -> ProviderResult<HashedPostState> {
+        if bundle_state
+            .state()
+            .values()
+            .any(|account| account.was_destroyed() && account.original_info.is_some())
+        {
+            return Err(ProviderError::UnsupportedProvider)
+        }
+        Ok(HashedPostState::from_bundle_state::<KeccakKeyHasher>(bundle_state.state()))
     }
 }
 
@@ -1338,7 +1324,7 @@ where
     }
 }
 
-impl<P, Node, N> DBProvider for RpcBlockchainStateProvider<P, Node, N>
+impl<P, Node, N> DbTxProvider for RpcBlockchainStateProvider<P, Node, N>
 where
     P: Provider<N> + Clone + 'static,
     N: Network,
@@ -1346,12 +1332,19 @@ where
 {
     type Tx = TxMock;
 
-    fn tx_ref(&self) -> &Self::Tx {
+    fn tx(&self) -> &Self::Tx {
         // We can't use a static here since TxMock doesn't allow direct construction
         // This is fine since we're just returning a mock transaction
-        unimplemented!("tx_ref not supported for RPC provider")
+        unimplemented!("tx not supported for RPC provider")
     }
+}
 
+impl<P, Node, N> DBProvider for RpcBlockchainStateProvider<P, Node, N>
+where
+    P: Provider<N> + Clone + 'static,
+    N: Network,
+    Node: NodeTypes,
+{
     fn tx_mut(&mut self) -> &mut Self::Tx {
         unimplemented!("tx_mut not supported for RPC provider")
     }
@@ -1489,13 +1482,14 @@ where
         Err(ProviderError::UnsupportedProvider)
     }
 
-    fn pending_block(&self) -> Result<Option<RecoveredBlock<Self::Block>>, ProviderError> {
+    fn pending_block(&self) -> Result<Option<Arc<RecoveredBlock<Self::Block>>>, ProviderError> {
         Err(ProviderError::UnsupportedProvider)
     }
 
     fn pending_block_and_receipts(
         &self,
-    ) -> Result<Option<(RecoveredBlock<Self::Block>, Vec<Self::Receipt>)>, ProviderError> {
+    ) -> Result<Option<RecoveredBlockAndExecutionOutput<Self::Block, Self::Receipt>>, ProviderError>
+    {
         Err(ProviderError::UnsupportedProvider)
     }
 
@@ -1764,13 +1758,23 @@ where
 impl<P, Node, N> StateProviderFactory for RpcBlockchainStateProvider<P, Node, N>
 where
     P: Provider<N> + Clone + 'static + Send + Sync,
-    Node: NodeTypes + 'static,
+    Node: NodeTypes,
     Node::ChainSpec: Send + Sync,
     N: Network,
     Self: Clone + 'static,
 {
+    type Primitives = PrimitivesTy<Node>;
+
     fn latest(&self) -> Result<StateProviderBox, ProviderError> {
         Ok(Box::new(self.with_block_id(self.best_block_number()?.into())))
+    }
+
+    fn state_with_block_appended(
+        &self,
+        _parent_hash: BlockHash,
+        _block: ExecutedBlock<PrimitivesTy<Node>>,
+    ) -> ProviderResult<StateProviderBox> {
+        Err(ProviderError::UnsupportedProvider)
     }
 
     fn state_by_block_id(&self, block_id: BlockId) -> Result<StateProviderBox, ProviderError> {

@@ -14,10 +14,13 @@ use crate::{
         TelosSidecarState,
     },
 };
-use alloy_consensus::{proofs::calculate_transaction_root, BlockHeader};
+use alloy_consensus::{
+    proofs::{calculate_receipt_root, calculate_transaction_root},
+    BlockHeader, TxReceipt,
+};
 use alloy_primitives::{Sealable, B256, U256};
 use reth_db_api::{cursor::DbCursorRO, tables, transaction::DbTx};
-use reth_ethereum_primitives::{calculate_receipt_root_no_memo, Receipt, TransactionSigned};
+use reth_ethereum_primitives::{Receipt, TransactionSigned};
 use reth_provider::{
     BlockBodyIndicesProvider, BlockHashReader, BlockNumReader, DBProvider, HeaderProvider,
     ReceiptProvider, RocksDBProviderFactory, StageCheckpointReader, TransactionsProvider,
@@ -663,7 +666,8 @@ where
             receipts.len()
         );
     }
-    let receipts_root = calculate_receipt_root_no_memo(&receipts);
+    let receipts_with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
+    let receipts_root = calculate_receipt_root(&receipts_with_bloom);
     if receipts_root != header.receipts_root() {
         eyre::bail!(
             "recomputed receipt root {receipts_root} differs from header {} at block {number}",

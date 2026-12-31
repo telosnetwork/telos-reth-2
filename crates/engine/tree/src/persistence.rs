@@ -1,33 +1,31 @@
 use crate::metrics::PersistenceMetrics;
 use alloy_eips::BlockNumHash;
-use crossbeam_channel::Sender as CrossbeamSender;
-use reth_chain_state::ExecutedBlock;
+use reth_concurrency::sync::{
+    channel::{mpsc, Sender},
+    thread::JoinHandle,
+    time::FastInstant as Instant,
+};
 use reth_errors::ProviderError;
 use reth_ethereum_primitives::EthPrimitives;
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     providers::ProviderNodeTypes, BalProvider, BlockExecutionWriter, BlockHashReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, ProviderFactory, SaveBlocksMode,
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, ProviderFactory, SaveBlocksInput,
 };
 use reth_prune::{PrunerError, PrunerWithFactory};
 use reth_stages_api::{MetricEvent, MetricEventsSender};
-use reth_tasks::spawn_os_thread;
-use std::{
-    sync::{
-        mpsc::{Receiver, SendError, Sender},
-        Arc,
-    },
-    thread::JoinHandle,
-    time::Duration,
-};
+use reth_tasks::spawn_thread;
+use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use tracing::{debug, error, instrument, warn};
 
 /// Unified result of any persistence operation.
 #[derive(Debug)]
 pub struct PersistenceResult {
-    /// The last block that was persisted, if any.
-    pub last_block: Option<BlockNumHash>,
+    /// The highest block whose non-state/trie outputs are persisted.
+    pub last_block: BlockNumHash,
+    /// The state/trie persistence frontier.
+    pub last_state_trie_block: BlockNumHash,
     /// The commit duration, only available for save-blocks operations.
     pub commit_duration: Option<Duration>,
 }
@@ -37,8 +35,8 @@ pub struct PersistenceResult {
 /// This is meant to be a spawned service that listens for various incoming persistence operations,
 /// performing those actions on disk, and returning the result in a channel.
 ///
-/// This should be spawned in its own thread with [`std::thread::spawn`], since this performs
-/// blocking I/O operations in an endless loop.
+/// This should be spawned in its own thread with [`reth_concurrency::sync::thread::spawn`], since
+/// this performs blocking I/O operations in an endless loop.
 #[derive(Debug)]
 pub struct PersistenceService<N>
 where
@@ -47,7 +45,7 @@ where
     /// The provider factory to use
     provider: ProviderFactory<N>,
     /// Incoming requests
-    incoming: Receiver<PersistenceAction<N::Primitives>>,
+    incoming: mpsc::Receiver<PersistenceAction<N::Primitives>>,
     /// The pruner
     pruner: PrunerWithFactory<ProviderFactory<N>>,
     /// metrics
@@ -69,7 +67,7 @@ where
     /// Create a new persistence service
     pub fn new(
         provider: ProviderFactory<N>,
-        incoming: Receiver<PersistenceAction<N::Primitives>>,
+        incoming: mpsc::Receiver<PersistenceAction<N::Primitives>>,
         pruner: PrunerWithFactory<ProviderFactory<N>>,
         sync_metrics_tx: MetricEventsSender,
     ) -> Self {
@@ -96,24 +94,25 @@ where
         while let Ok(action) = self.incoming.recv() {
             match action {
                 PersistenceAction::RemoveBlocksAbove(new_tip_num, sender) => {
-                    let last_block = self.on_remove_blocks_above(new_tip_num)?;
+                    let result = self.on_remove_blocks_above(new_tip_num)?;
                     // send new sync metrics based on removed blocks
                     let _ =
                         self.sync_metrics_tx.send(MetricEvent::SyncHeight { height: new_tip_num });
-                    let _ = sender.send(PersistenceResult { last_block, commit_duration: None });
+                    let _ = sender.send(result);
                 }
-                PersistenceAction::SaveBlocks(blocks, sender) => {
-                    let result = self.on_save_blocks(blocks)?;
-                    let result_number = result.last_block.map(|b| b.number);
+                PersistenceAction::SaveBlocks(input, sender) => {
+                    let new_db_tip = input.new_db_tip();
+                    let db_tip_advanced = input.prev_db_tip() < new_db_tip;
+                    let result = self.on_save_blocks(input)?;
 
                     let _ = sender.send(result);
 
-                    if let Some(block_number) = result_number {
+                    if db_tip_advanced {
                         // send new sync metrics based on saved blocks
                         let _ = self
                             .sync_metrics_tx
-                            .send(MetricEvent::SyncHeight { height: block_number });
-                        self.maybe_run_pruner(block_number)?;
+                            .send(MetricEvent::SyncHeight { height: new_db_tip });
+                        self.maybe_run_pruner(new_db_tip)?;
                     }
                 }
                 PersistenceAction::SaveFinalizedBlock(finalized_block) => {
@@ -131,28 +130,41 @@ where
     fn on_remove_blocks_above(
         &self,
         new_tip_num: u64,
-    ) -> Result<Option<BlockNumHash>, PersistenceError> {
+    ) -> Result<PersistenceResult, PersistenceError> {
         debug!(target: "engine::persistence", ?new_tip_num, "Removing blocks");
         let start_time = Instant::now();
         let provider_rw = self.provider.database_provider_rw()?;
 
-        let new_tip_hash = provider_rw.block_hash(new_tip_num)?;
-        provider_rw.remove_block_and_execution_above(new_tip_num)?;
+        let new_tip_hash = provider_rw
+            .block_hash(new_tip_num)?
+            .ok_or_else(|| ProviderError::HeaderNotFound(new_tip_num.into()))?;
+        let frontiers = provider_rw.remove_block_and_execution_above(new_tip_num)?;
+        debug_assert_eq!(frontiers.db_tip, new_tip_num);
+        let last_block = BlockNumHash::new(new_tip_num, new_tip_hash);
+        let last_state_trie_block = if frontiers.partial_state_trie == new_tip_num {
+            last_block
+        } else {
+            let hash = provider_rw.block_hash(frontiers.partial_state_trie)?.ok_or_else(|| {
+                ProviderError::HeaderNotFound(frontiers.partial_state_trie.into())
+            })?;
+            BlockNumHash::new(frontiers.partial_state_trie, hash)
+        };
         provider_rw.commit()?;
 
         debug!(target: "engine::persistence", ?new_tip_num, ?new_tip_hash, "Removed blocks from disk");
         self.metrics.remove_blocks_above_duration_seconds.record(start_time.elapsed());
-        Ok(new_tip_hash.map(|hash| BlockNumHash { hash, number: new_tip_num }))
+        Ok(PersistenceResult { last_block, last_state_trie_block, commit_duration: None })
     }
 
-    #[instrument(level = "debug", target = "engine::persistence", skip_all, fields(block_count = blocks.len()))]
+    #[instrument(level = "debug", target = "engine::persistence", skip_all, fields(block_count = input.persist_rest_blocks().len()))]
     fn on_save_blocks(
         &mut self,
-        blocks: Vec<ExecutedBlock<N::Primitives>>,
+        input: SaveBlocksInput<N::Primitives>,
     ) -> Result<PersistenceResult, PersistenceError> {
-        let first_block = blocks.first().map(|b| b.recovered_block.num_hash());
-        let last_block = blocks.last().map(|b| b.recovered_block.num_hash());
-        let block_count = blocks.len();
+        let first_block =
+            input.first_persist_rest_block().map(|block| block.recovered_block().num_hash());
+        let last_block = input.last_block();
+        let block_count = input.persist_rest_blocks().len();
 
         let pending_finalized = self.pending_finalized_block.take();
         let pending_safe = self.pending_safe_block.take();
@@ -161,35 +173,53 @@ where
 
         let start_time = Instant::now();
 
-        if let Some(last) = last_block {
-            let provider_rw = self.provider.database_provider_rw()?;
-            provider_rw.save_blocks(blocks, SaveBlocksMode::Full)?;
+        let canonical_blocks = input
+            .persist_rest_blocks()
+            .iter()
+            .map(|block| block.recovered_block().num_hash())
+            .collect::<Vec<_>>();
+        // BALs live outside the main database and have no startup recovery. Flush them before the
+        // main commit, so that a crash or a flush error never leaves a persisted block without
+        // its BAL. A BAL for a block that is not persisted afterwards is harmless.
+        self.provider.bal_store().flush(&canonical_blocks)?;
 
-            if let Some(finalized) = pending_finalized {
-                provider_rw.save_finalized_block_number(finalized.min(last.number))?;
-                if finalized > last.number {
-                    self.pending_finalized_block = Some(finalized);
-                }
-            }
-            if let Some(safe) = pending_safe {
-                provider_rw.save_safe_block_number(safe.min(last.number))?;
-                if safe > last.number {
-                    self.pending_safe_block = Some(safe);
-                }
-            }
+        let provider_rw = self.provider.database_provider_rw()?;
+        let last_state_trie_block = if let Some(block) = input.state_trie_blocks().last() {
+            // Newly written static-file headers are not readable until commit finalizes their
+            // index.
+            block.recovered_block().num_hash()
+        } else {
+            // If the state/trie frontier did not advance, its block is excluded from
+            // `state_trie_blocks()` and must be loaded from already-persisted storage.
+            let number = input.new_partial_state_trie();
+            let hash = provider_rw
+                .block_hash(number)?
+                .ok_or_else(|| ProviderError::HeaderNotFound(number.into()))?;
+            BlockNumHash::new(number, hash)
+        };
+        provider_rw.save_blocks(&input)?;
 
-            provider_rw.commit()?;
-            let _ = self.provider.bal_store().flush().inspect_err(|err| {
-                warn!(target: "engine::persistence", last=?last_block, ?err, "Failed to flush BAL store");
-            });
-            debug!(target: "engine::persistence", first=?first_block, last=?last_block, "Saved range of blocks");
+        if let Some(finalized) = pending_finalized {
+            provider_rw.save_finalized_block_number(finalized.min(last_block.number))?;
+            if finalized > last_block.number {
+                self.pending_finalized_block = Some(finalized);
+            }
         }
+        if let Some(safe) = pending_safe {
+            provider_rw.save_safe_block_number(safe.min(last_block.number))?;
+            if safe > last_block.number {
+                self.pending_safe_block = Some(safe);
+            }
+        }
+
+        provider_rw.commit()?;
+        debug!(target: "engine::persistence", first=?first_block, last=?last_block, "Saved range of blocks");
 
         let elapsed = start_time.elapsed();
         self.metrics.save_blocks_batch_size.record(block_count as f64);
         self.metrics.save_blocks_duration_seconds.record(elapsed);
 
-        Ok(PersistenceResult { last_block, commit_duration: Some(elapsed) })
+        Ok(PersistenceResult { last_block, last_state_trie_block, commit_duration: Some(elapsed) })
     }
 
     fn maybe_run_pruner(&mut self, block_number: u64) -> Result<(), PersistenceError> {
@@ -232,18 +262,14 @@ pub enum PersistenceError {
 /// A signal to the persistence service that part of the tree state can be persisted.
 #[derive(Debug)]
 pub enum PersistenceAction<N: NodePrimitives = EthPrimitives> {
-    /// The section of tree state that should be persisted. These blocks are expected in order of
-    /// increasing block number.
-    ///
-    /// First, header, transaction, and receipt-related data should be written to static files.
-    /// Then the execution history-related data will be written to the database.
-    SaveBlocks(Vec<ExecutedBlock<N>>, CrossbeamSender<PersistenceResult>),
+    /// Advances the block-data and state/trie persistence frontiers described by the input.
+    SaveBlocks(SaveBlocksInput<N>, Sender<PersistenceResult>),
 
     /// Removes block data above the given block number from the database.
     ///
     /// This will first update checkpoints from the database, then remove actual block data from
     /// static files.
-    RemoveBlocksAbove(u64, CrossbeamSender<PersistenceResult>),
+    RemoveBlocksAbove(u64, Sender<PersistenceResult>),
 
     /// Update the persisted finalized block on disk
     SaveFinalizedBlock(u64),
@@ -256,18 +282,18 @@ pub enum PersistenceAction<N: NodePrimitives = EthPrimitives> {
 #[derive(Debug, Clone)]
 pub struct PersistenceHandle<N: NodePrimitives = EthPrimitives> {
     /// The channel used to communicate with the persistence service
-    sender: Sender<PersistenceAction<N>>,
+    sender: mpsc::Sender<PersistenceAction<N>>,
     /// Guard that joins the service thread when all handles are dropped.
     /// Uses `Arc` so the handle remains `Clone`.
     _service_guard: Arc<ServiceGuard>,
 }
 
 impl<T: NodePrimitives> PersistenceHandle<T> {
-    /// Create a new [`PersistenceHandle`] from a [`Sender<PersistenceAction>`].
+    /// Create a new [`PersistenceHandle`] from a [`mpsc::Sender<PersistenceAction>`].
     ///
     /// This is intended for testing purposes where you want to mock the persistence service.
     /// For production use, prefer [`spawn_service`](Self::spawn_service).
-    pub fn new(sender: Sender<PersistenceAction<T>>) -> Self {
+    pub fn new(sender: mpsc::Sender<PersistenceAction<T>>) -> Self {
         Self { sender, _service_guard: Arc::new(ServiceGuard(None)) }
     }
 
@@ -285,12 +311,12 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
         N: ProviderNodeTypes,
     {
         // create the initial channels
-        let (db_service_tx, db_service_rx) = std::sync::mpsc::channel();
+        let (db_service_tx, db_service_rx) = mpsc::channel();
 
         // spawn the persistence service
         let db_service =
             PersistenceService::new(provider_factory, db_service_rx, pruner, sync_metrics_tx);
-        let join_handle = spawn_os_thread("persistence", || {
+        let join_handle = spawn_thread("persistence", || {
             if let Err(err) = db_service.run() {
                 error!(target: "engine::persistence", ?err, "Persistence service failed");
             }
@@ -307,24 +333,21 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
     pub fn send_action(
         &self,
         action: PersistenceAction<T>,
-    ) -> Result<(), SendError<PersistenceAction<T>>> {
+    ) -> Result<(), mpsc::SendError<PersistenceAction<T>>> {
         self.sender.send(action)
     }
 
-    /// Tells the persistence service to save a certain list of finalized blocks. The blocks are
-    /// assumed to be ordered by block number.
+    /// Tells the persistence service to advance its block-data and state/trie frontiers.
     ///
     /// This returns the latest hash that has been saved, allowing removal of that block and any
     /// previous blocks from in-memory data structures. This value is returned in the receiver end
     /// of the sender argument.
-    ///
-    /// If there are no blocks to persist, then `None` is sent in the sender.
     pub fn save_blocks(
         &self,
-        blocks: Vec<ExecutedBlock<T>>,
-        tx: CrossbeamSender<PersistenceResult>,
-    ) -> Result<(), SendError<PersistenceAction<T>>> {
-        self.send_action(PersistenceAction::SaveBlocks(blocks, tx))
+        input: SaveBlocksInput<T>,
+        tx: Sender<PersistenceResult>,
+    ) -> Result<(), mpsc::SendError<PersistenceAction<T>>> {
+        self.send_action(PersistenceAction::SaveBlocks(input, tx))
     }
 
     /// Queues the finalized block number to be persisted on disk.
@@ -334,7 +357,7 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
     pub fn save_finalized_block_number(
         &self,
         finalized_block: u64,
-    ) -> Result<(), SendError<PersistenceAction<T>>> {
+    ) -> Result<(), mpsc::SendError<PersistenceAction<T>>> {
         self.send_action(PersistenceAction::SaveFinalizedBlock(finalized_block))
     }
 
@@ -345,7 +368,7 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
     pub fn save_safe_block_number(
         &self,
         safe_block: u64,
-    ) -> Result<(), SendError<PersistenceAction<T>>> {
+    ) -> Result<(), mpsc::SendError<PersistenceAction<T>>> {
         self.send_action(PersistenceAction::SaveSafeBlock(safe_block))
     }
 
@@ -357,8 +380,8 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
     pub fn remove_blocks_above(
         &self,
         block_num: u64,
-        tx: CrossbeamSender<PersistenceResult>,
-    ) -> Result<(), SendError<PersistenceAction<T>>> {
+        tx: Sender<PersistenceResult>,
+    ) -> Result<(), mpsc::SendError<PersistenceAction<T>>> {
         self.send_action(PersistenceAction::RemoveBlocksAbove(block_num, tx))
     }
 }
@@ -388,15 +411,18 @@ impl Drop for ServiceGuard {
 mod tests {
     use super::*;
     use alloy_eips::NumHash;
-    use alloy_primitives::{BlockHash, BlockNumber, Bytes, B256, U256};
-    use reth_chain_state::test_utils::TestBlockBuilder;
+    use alloy_primitives::{Address, BlockHash, BlockNumber, Bytes, B256, U256};
+    use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
+    use reth_concurrency::sync::{channel, thread};
+    use reth_db::{models::ShardedKey, tables, BlockNumberList};
+    use reth_db_common::init::init_genesis;
     use reth_exex_types::FinishedExExHeight;
     use reth_provider::{
-        providers::{ProviderFactoryBuilder, ReadOnlyConfig},
+        providers::{BlockchainProvider, ProviderFactoryBuilder, ReadOnlyConfig},
         test_utils::{create_test_provider_factory, MockNodeTypes},
-        AccountReader, BalConfig, BalNotificationStream, BalStore, BalStoreHandle,
-        ChainSpecProvider, HeaderProvider, InMemoryBalStore, ProviderError, ProviderResult, RawBal,
-        StorageSettingsCache, TryIntoHistoricalStateProvider,
+        AccountReader, BalConfig, BalStore, BalStoreHandle, BlockNumReader, ChainSpecProvider,
+        HeaderProvider, InMemoryBalStore, ProviderError, ProviderResult, RawBal, RocksDBBalStore,
+        RocksDBProviderFactory, StateProviderFactory, StorageSettingsCache,
     };
     use reth_prune::Pruner;
     use reth_prune_types::PruneMode;
@@ -404,6 +430,7 @@ mod tests {
 
     fn default_persistence_handle() -> PersistenceHandle<EthPrimitives> {
         let provider = create_test_provider_factory();
+        init_genesis(&provider).unwrap();
 
         let (_finished_exex_height_tx, finished_exex_height_rx) =
             tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
@@ -415,7 +442,41 @@ mod tests {
         PersistenceHandle::<EthPrimitives>::spawn_service(provider, pruner, sync_metrics_tx)
     }
 
-    #[test]
+    fn full_save_input(
+        blocks: Vec<ExecutedBlock<EthPrimitives>>,
+    ) -> SaveBlocksInput<EthPrimitives> {
+        let prev_tip = blocks
+            .first()
+            .map(|block| block.recovered_block().number.saturating_sub(1))
+            .expect("save input must not be empty");
+        let new_tip =
+            blocks.last().map(|block| block.recovered_block().number).expect("checked non-empty");
+        SaveBlocksInput::new(blocks, prev_tip, prev_tip, new_tip, new_tip)
+    }
+
+    /// A BAL store whose flush and prune both fail.
+    #[derive(Debug)]
+    struct FailingBalStore;
+
+    impl BalStore for FailingBalStore {
+        fn insert(&self, _num_hash: NumHash, _bal: RawBal) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        fn flush(&self, _blocks: &[NumHash]) -> ProviderResult<()> {
+            Err(ProviderError::other(std::io::Error::other("BAL store flush failed")))
+        }
+
+        fn prune(&self, _tip: BlockNumber) -> ProviderResult<usize> {
+            Err(ProviderError::other(std::io::Error::other("BAL store prune failed")))
+        }
+
+        fn get_by_hashes(&self, block_hashes: &[BlockHash]) -> ProviderResult<Vec<Option<Bytes>>> {
+            Ok(vec![None; block_hashes.len()])
+        }
+    }
+
+    #[reth_concurrency::test]
     fn test_pruner_prunes_bal_store() {
         reth_tracing::init_test_tracing();
 
@@ -437,7 +498,7 @@ mod tests {
             tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 0, 0, None, finished_exex_height_rx);
-        let (_db_service_tx, db_service_rx) = std::sync::mpsc::channel();
+        let (_db_service_tx, db_service_rx) = mpsc::channel();
         let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
         let mut service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
 
@@ -449,109 +510,195 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_pruner_ignores_bal_store_prune_error() {
         reth_tracing::init_test_tracing();
 
-        let provider = create_test_provider_factory()
-            .with_bal_store(BalStoreHandle::new(FailingPruneBalStore));
+        let provider =
+            create_test_provider_factory().with_bal_store(BalStoreHandle::new(FailingBalStore));
         let (_finished_exex_height_tx, finished_exex_height_rx) =
             tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 0, 0, None, finished_exex_height_rx);
-        let (_db_service_tx, db_service_rx) = std::sync::mpsc::channel();
+        let (_db_service_tx, db_service_rx) = mpsc::channel();
         let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
         let mut service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
 
         service.maybe_run_pruner(2).unwrap();
     }
 
-    #[derive(Debug)]
-    struct FailingPruneBalStore;
+    #[reth_concurrency::test]
+    fn test_remove_blocks_above_requires_tip_header() {
+        let provider = create_test_provider_factory();
+        init_genesis(&provider).unwrap();
 
-    impl BalStore for FailingPruneBalStore {
-        fn insert(&self, _num_hash: NumHash, _bal: RawBal) -> ProviderResult<()> {
-            Ok(())
-        }
+        let (_finished_exex_height_tx, finished_exex_height_rx) =
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let pruner =
+            Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
+        let (_db_service_tx, db_service_rx) = mpsc::channel();
+        let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
+        let service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
 
-        fn prune(&self, _tip: BlockNumber) -> ProviderResult<usize> {
-            Err(ProviderError::other(std::io::Error::other("BAL store prune failed")))
-        }
-
-        fn get_by_hashes(&self, block_hashes: &[BlockHash]) -> ProviderResult<Vec<Option<Bytes>>> {
-            Ok(vec![None; block_hashes.len()])
-        }
-
-        fn bal_stream(&self) -> BalNotificationStream {
-            BalStoreHandle::noop().bal_stream()
-        }
+        assert!(matches!(
+            service.on_remove_blocks_above(1),
+            Err(PersistenceError::ProviderError(ProviderError::HeaderNotFound(_)))
+        ));
     }
 
-    #[test]
-    fn test_save_blocks_empty() {
-        reth_tracing::init_test_tracing();
-        let handle = default_persistence_handle();
-
-        let blocks = vec![];
-        let (tx, rx) = crossbeam_channel::bounded(1);
-
-        handle.save_blocks(blocks, tx).unwrap();
-
-        let result = rx.recv().unwrap();
-        assert!(result.last_block.is_none());
-    }
-
-    #[test]
+    #[reth_concurrency::test]
     fn test_save_blocks_single_block() {
         reth_tracing::init_test_tracing();
         let handle = default_persistence_handle();
-        let block_number = 0;
+        let block_number = 1;
         let mut test_block_builder = TestBlockBuilder::eth();
         let executed =
             test_block_builder.get_executed_block_with_number(block_number, B256::random());
         let block_hash = executed.recovered_block().hash();
 
-        let blocks = vec![executed];
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let blocks = full_save_input(vec![executed]);
+        let (tx, rx) = channel::bounded(1);
 
         handle.save_blocks(blocks, tx).unwrap();
 
         let result = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("test timed out");
 
-        assert_eq!(block_hash, result.last_block.unwrap().hash);
+        assert_eq!(block_hash, result.last_block.hash);
+        assert_eq!(result.last_state_trie_block, result.last_block);
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    fn test_save_blocks_flushes_bal_store() {
+        reth_tracing::init_test_tracing();
+        let provider = create_test_provider_factory();
+        let bal_store = BalStoreHandle::new(RocksDBBalStore::new(provider.rocksdb_provider()));
+        let provider = provider.with_bal_store(bal_store);
+        init_genesis(&provider).unwrap();
+
+        let mut test_block_builder = TestBlockBuilder::eth();
+        let executed = test_block_builder.get_executed_block_with_number(1, B256::random());
+        let num_hash = executed.recovered_block().num_hash();
+        let raw_bal = Bytes::from_static(&[0xc0]);
+
+        provider.bal_store().insert(num_hash, RawBal::new(raw_bal.clone())).unwrap();
+
+        let (_finished_exex_height_tx, finished_exex_height_rx) =
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let pruner =
+            Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
+        let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
+        let handle = PersistenceHandle::<EthPrimitives>::spawn_service(
+            provider.clone(),
+            pruner,
+            sync_metrics_tx,
+        );
+        let (tx, rx) = channel::bounded(1);
+
+        handle.save_blocks(full_save_input(vec![executed]), tx).unwrap();
+
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("test timed out");
+        assert_eq!(result.last_block, num_hash);
+        let persisted_store = RocksDBBalStore::new(provider.rocksdb_provider());
+        assert_eq!(persisted_store.get_by_hash(num_hash.hash).unwrap(), Some(raw_bal));
+    }
+
+    #[reth_concurrency::test]
+    fn test_save_blocks_does_not_commit_on_bal_flush_error() {
+        reth_tracing::init_test_tracing();
+        let provider =
+            create_test_provider_factory().with_bal_store(BalStoreHandle::new(FailingBalStore));
+        init_genesis(&provider).unwrap();
+
+        let (_finished_exex_height_tx, finished_exex_height_rx) =
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let pruner =
+            Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
+        let (_db_service_tx, db_service_rx) = mpsc::channel();
+        let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
+        let mut service =
+            PersistenceService::new(provider.clone(), db_service_rx, pruner, sync_metrics_tx);
+
+        let mut test_block_builder = TestBlockBuilder::eth();
+        let executed = test_block_builder.get_executed_block_with_number(1, B256::random());
+
+        assert!(matches!(
+            service.on_save_blocks(full_save_input(vec![executed])),
+            Err(PersistenceError::ProviderError(_))
+        ));
+        assert_eq!(provider.last_block_number().unwrap(), 0);
+    }
+
+    #[reth_concurrency::test]
+    fn test_save_blocks_retries_after_commit_failure_with_flushed_bal() {
+        reth_tracing::init_test_tracing();
+        let provider = create_test_provider_factory();
+        let bal_store = BalStoreHandle::new(RocksDBBalStore::new(provider.rocksdb_provider()));
+        let provider = provider.with_bal_store(bal_store);
+
+        let (_finished_exex_height_tx, finished_exex_height_rx) =
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let pruner =
+            Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
+        let (_db_service_tx, db_service_rx) = mpsc::channel();
+        let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
+        let mut service =
+            PersistenceService::new(provider.clone(), db_service_rx, pruner, sync_metrics_tx);
+
+        let mut test_block_builder = TestBlockBuilder::eth();
+        let executed = test_block_builder.get_executed_block_with_number(1, B256::random());
+        let num_hash = executed.recovered_block().num_hash();
+        let raw_bal = Bytes::from_static(&[0xc0]);
+        provider.bal_store().insert(num_hash, RawBal::new(raw_bal.clone())).unwrap();
+
+        // Without genesis, the unadvanced state/trie frontier at block 0 has no header, so the
+        // save fails after the BAL flush and before the commit, like a crash between the two.
+        assert!(matches!(
+            service.on_save_blocks(SaveBlocksInput::new(vec![executed.clone()], 0, 0, 1, 0)),
+            Err(PersistenceError::ProviderError(ProviderError::HeaderNotFound(_)))
+        ));
+        let persisted_store = RocksDBBalStore::new(provider.rocksdb_provider());
+        assert_eq!(persisted_store.get_by_hash(num_hash.hash).unwrap(), Some(raw_bal.clone()));
+        assert!(provider.header(num_hash.hash).unwrap().is_none());
+
+        // The leftover BAL does not get in the way of persisting the block again.
+        init_genesis(&provider).unwrap();
+        let result = service.on_save_blocks(full_save_input(vec![executed])).unwrap();
+        assert_eq!(result.last_block, num_hash);
+        assert_eq!(provider.last_block_number().unwrap(), 1);
+        assert_eq!(persisted_store.get_by_hash(num_hash.hash).unwrap(), Some(raw_bal));
+    }
+
+    #[reth_concurrency::test]
     fn test_save_blocks_multiple_blocks() {
         reth_tracing::init_test_tracing();
         let handle = default_persistence_handle();
 
         let mut test_block_builder = TestBlockBuilder::eth();
-        let blocks = test_block_builder.get_executed_blocks(0..5).collect::<Vec<_>>();
+        let blocks = test_block_builder.get_executed_blocks(1..6).collect::<Vec<_>>();
         let last_hash = blocks.last().unwrap().recovered_block().hash();
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = channel::bounded(1);
 
-        handle.save_blocks(blocks, tx).unwrap();
+        handle.save_blocks(full_save_input(blocks), tx).unwrap();
         let result = rx.recv().unwrap();
-        assert_eq!(last_hash, result.last_block.unwrap().hash);
+        assert_eq!(last_hash, result.last_block.hash);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_save_blocks_multiple_calls() {
         reth_tracing::init_test_tracing();
         let handle = default_persistence_handle();
 
-        let ranges = [0..1, 1..2, 2..4, 4..5];
+        let ranges = [1..2, 2..3, 3..5, 5..6];
         let mut test_block_builder = TestBlockBuilder::eth();
         for range in ranges {
             let blocks = test_block_builder.get_executed_blocks(range).collect::<Vec<_>>();
             let last_hash = blocks.last().unwrap().recovered_block().hash();
-            let (tx, rx) = crossbeam_channel::bounded(1);
+            let (tx, rx) = channel::bounded(1);
 
-            handle.save_blocks(blocks, tx).unwrap();
+            handle.save_blocks(full_save_input(blocks), tx).unwrap();
 
             let result = rx.recv().unwrap();
-            assert_eq!(last_hash, result.last_block.unwrap().hash);
+            assert_eq!(last_hash, result.last_block.hash);
         }
     }
 
@@ -562,15 +709,12 @@ mod tests {
     /// a single commit. Both read committed state, so the pruner didn't see the
     /// new entries and its batch overwrote them. The fix commits `save_blocks`
     /// first, then runs the pruner against committed state in a separate provider.
-    #[test]
+    #[reth_concurrency::test]
     fn test_save_blocks_then_prune_preserves_new_history() {
-        use reth_db::{models::ShardedKey, tables, BlockNumberList};
-        use reth_provider::RocksDBProviderFactory;
-
         reth_tracing::init_test_tracing();
 
         let provider_factory = create_test_provider_factory();
-        let tracked_addr = alloy_primitives::Address::from([0xBE; 20]);
+        let tracked_addr = Address::repeat_byte(0xBE);
 
         // Phase 1: Establish baseline history for blocks 0..20.
         let rocksdb = provider_factory.rocksdb_provider();
@@ -604,6 +748,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native directory watcher")]
     fn test_read_only_consistency_across_reorg() {
         reth_tracing::init_test_tracing();
 
@@ -623,29 +768,30 @@ mod tests {
             .expect("failed to open read-only provider factory");
         secondary.set_storage_settings_cache(reth_provider::StorageSettings::v2());
 
-        // --- Phase 1: Write blocks 0..3 via the primary ---
+        // --- Phase 1: Write blocks 1 and 2 via the primary ---
+        let genesis_hash = init_genesis(&provider_factory).unwrap();
         let mut test_block_builder = TestBlockBuilder::eth().with_state();
         let signer = test_block_builder.signer;
-        let blocks_a: Vec<_> = test_block_builder.get_executed_blocks(0..3).collect();
-        let hash_a1 = blocks_a[1].recovered_block().hash();
-        let hash_a2 = blocks_a[2].recovered_block().hash();
-
-        // Compute expected signer state after each block from tx counts.
-        let single_cost = TestBlockBuilder::<EthPrimitives>::single_tx_cost();
         let initial_balance = U256::from(10).pow(U256::from(18));
-        let txs_in_block0 = blocks_a[0].recovered_block().body().transactions.len() as u64;
-        let txs_in_block1 = blocks_a[1].recovered_block().body().transactions.len() as u64;
+        let block_a1 = test_block_builder.get_executed_block_with_number(1, genesis_hash);
+        let hash_a1 = block_a1.recovered_block().hash();
+        let block_a2 = test_block_builder.get_executed_block_with_number(2, hash_a1);
+        let hash_a2 = block_a2.recovered_block().hash();
 
-        let balance_after_block0 = initial_balance - single_cost * U256::from(txs_in_block0);
-        let nonce_after_block0 = txs_in_block0;
-        let balance_after_block1 = balance_after_block0 - single_cost * U256::from(txs_in_block1);
-        let nonce_after_block1 = nonce_after_block0 + txs_in_block1;
+        // Compute expected signer state after block 1 from its transaction count.
+        let single_cost = TestBlockBuilder::<EthPrimitives>::single_tx_cost();
+        let txs_in_block1 = block_a1.recovered_block().body().transactions.len() as u64;
 
-        {
-            let provider_rw = provider_factory.database_provider_rw().unwrap();
-            provider_rw.save_blocks(blocks_a, SaveBlocksMode::Full).unwrap();
-            provider_rw.commit().unwrap();
-        }
+        let balance_after_block1 = initial_balance - single_cost * U256::from(txs_in_block1);
+        let nonce_after_block1 = txs_in_block1;
+
+        let provider_rw = provider_factory.database_provider_rw().unwrap();
+        let input = SaveBlocksInput::new(vec![block_a1, block_a2], 0, 0, 2, 2);
+        provider_rw.save_blocks(&input).unwrap();
+        provider_rw.commit().unwrap();
+
+        let primary = BlockchainProvider::new(provider_factory.clone()).unwrap();
+        let secondary_blockchain = BlockchainProvider::new(secondary.clone()).unwrap();
 
         // Secondary catches up and sees all 3 blocks.
         // Hold this provider (and its MDBX RO tx) across the reorg to test snapshot isolation.
@@ -658,14 +804,14 @@ mod tests {
 
         // Check the primary can read its own historical state.
         {
-            let primary_state_at_1 = provider_factory.history_by_block_number(1).unwrap();
+            let primary_state_at_1 = primary.history_by_block_number(1).unwrap();
             let primary_account = primary_state_at_1.basic_account(&signer).unwrap();
             assert!(primary_account.is_some(), "primary: signer must exist at block 1");
         }
 
         // Verify historical state at block 1 is accessible via changesets on the secondary.
         {
-            let state_at_1 = secondary.history_by_block_number(1).unwrap();
+            let state_at_1 = secondary_blockchain.history_by_block_number(1).unwrap();
             let account_at_1 = state_at_1.basic_account(&signer).unwrap();
             assert!(account_at_1.is_some(), "signer account must exist at block 1");
             let account_at_1 = account_at_1.unwrap();
@@ -686,6 +832,8 @@ mod tests {
             balance_after_block1 - single_cost * U256::from(txs_in_block_b2);
         let nonce_after_reorg_block2 = nonce_after_block1 + txs_in_block_b2;
 
+        let state_at_1 = secondary_blockchain.history_by_block_number(1).unwrap();
+
         // Spawn the reorg on a background thread because `commit_unwind` calls
         // `wait_for_pre_commit_readers()` which blocks until the secondary's held
         // RO tx is dropped.
@@ -694,18 +842,20 @@ mod tests {
         // reorg thread is on
         #[expect(clippy::redundant_clone)]
         let pf = provider_factory.clone();
-        let reorg_handle = std::thread::spawn(move || {
+        let reorg_handle = thread::spawn(move || {
             let provider_rw = pf.database_provider_rw().unwrap();
-            provider_rw.remove_block_and_execution_above(1).unwrap();
+            let frontiers = provider_rw.remove_block_and_execution_above(1).unwrap();
+            assert_eq!(frontiers.partial_state_trie, 1);
             provider_rw.commit().unwrap();
 
             let provider_rw = pf.database_provider_rw().unwrap();
-            provider_rw.save_blocks(vec![block_b2], SaveBlocksMode::Full).unwrap();
+            let input = SaveBlocksInput::new(vec![block_b2], 1, 1, 2, 2);
+            provider_rw.save_blocks(&input).unwrap();
             provider_rw.commit().unwrap();
         });
 
         // Give the reorg thread time to start and block on wait_for_pre_commit_readers.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
 
         // The pre-reorg provider still holds its MDBX snapshot — it must still see
         // the OLD block 2 from before the reorg.
@@ -720,25 +870,24 @@ mod tests {
             "pre-reorg provider must still see block 1"
         );
 
-        // The held RO tx must still be able to read historical state at block 1 via
-        // changesets, even though the reorg thread is about to rewrite block 2's data.
-        // Consuming pre_reorg_provider here also unblocks the reorg commit.
-        let state_at_1 = pre_reorg_provider.try_into_history_at_block(1).unwrap();
+        // The held overlay-backed provider must still read historical state at block 1, even
+        // though the reorg thread is about to rewrite block 2's data.
         let account = state_at_1.basic_account(&signer).unwrap();
         assert!(
             account.is_some(),
-            "pre-reorg RO tx must still read signer at block 1 during reorg"
+            "pre-reorg state provider must still read signer at block 1 during reorg"
         );
         let account = account.unwrap();
         assert_eq!(
             account.balance, balance_after_block1,
-            "pre-reorg RO tx: signer balance at block 1 during reorg"
+            "pre-reorg state provider: signer balance at block 1 during reorg"
         );
         assert_eq!(
             account.nonce, nonce_after_block1,
-            "pre-reorg RO tx: signer nonce at block 1 during reorg"
+            "pre-reorg state provider: signer nonce at block 1 during reorg"
         );
         drop(state_at_1);
+        drop(pre_reorg_provider);
         reorg_handle.join().expect("reorg thread panicked");
 
         // A new provider catches up and sees the reorged chain.
@@ -758,7 +907,8 @@ mod tests {
         );
 
         // Verify historical state at block 1 is still accessible after the reorg.
-        let state_at_1 = secondary.history_by_block_number(1).unwrap();
+        let secondary_blockchain = BlockchainProvider::new(secondary).unwrap();
+        let state_at_1 = secondary_blockchain.history_by_block_number(1).unwrap();
         let account_at_1 = state_at_1.basic_account(&signer).unwrap();
         assert!(account_at_1.is_some(), "signer account must exist at block 1 after reorg");
         let account_at_1 = account_at_1.unwrap();
@@ -772,7 +922,7 @@ mod tests {
         );
 
         // Verify the latest state (at block 2) reflects the reorged execution.
-        let state_at_2 = secondary.history_by_block_number(2).unwrap();
+        let state_at_2 = secondary_blockchain.history_by_block_number(2).unwrap();
         let account_at_2 = state_at_2.basic_account(&signer).unwrap();
         assert!(account_at_2.is_some(), "signer account must exist at block 2 after reorg");
         let account_at_2 = account_at_2.unwrap();

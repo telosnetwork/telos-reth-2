@@ -7,22 +7,23 @@ use crate::{
         TelosSidecarStore,
     },
 };
-use alloy_consensus::{ReceiptEnvelope, Transaction, TxType};
+use alloy_consensus::{Header, ReceiptEnvelope, Transaction, TxType};
 use alloy_eips::Typed2718;
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::{Block, EthPrimitives};
-use reth_primitives_traits::SealedBlock;
+use reth_primitives_traits::{RecoveredBlock, SealedHeader};
 use reth_rpc_convert::transaction::{ConvertReceiptInput, ReceiptConverter};
 use reth_rpc_eth_types::{receipt::EthReceiptConverter, EthApiError};
 use std::sync::Arc;
 
-/// RPC receipt converter that derives Telos's charged gas price from authenticated sidecars.
+/// RPC receipt converter that authenticates Telos execution context using accepted sidecars.
 pub struct TelosReceiptConverter<ChainSpec> {
     inner: EthReceiptConverter<ChainSpec>,
     sidecar_store: Arc<dyn TelosSidecarStore>,
     execution_anchor: TelosExecutionAnchor,
+    legacy_receipt_gas_price: bool,
 }
 
 impl<ChainSpec> Clone for TelosReceiptConverter<ChainSpec> {
@@ -31,6 +32,7 @@ impl<ChainSpec> Clone for TelosReceiptConverter<ChainSpec> {
             inner: self.inner.clone(),
             sidecar_store: self.sidecar_store.clone(),
             execution_anchor: self.execution_anchor,
+            legacy_receipt_gas_price: self.legacy_receipt_gas_price,
         }
     }
 }
@@ -39,6 +41,7 @@ impl<ChainSpec> std::fmt::Debug for TelosReceiptConverter<ChainSpec> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TelosReceiptConverter")
             .field("execution_anchor", &self.execution_anchor)
+            .field("legacy_receipt_gas_price", &self.legacy_receipt_gas_price)
             .finish_non_exhaustive()
     }
 }
@@ -50,7 +53,18 @@ impl<ChainSpec> TelosReceiptConverter<ChainSpec> {
         sidecar_store: Arc<dyn TelosSidecarStore>,
         execution_anchor: TelosExecutionAnchor,
     ) -> Self {
-        Self { inner: EthReceiptConverter::new(chain_spec), sidecar_store, execution_anchor }
+        Self {
+            inner: EthReceiptConverter::new(chain_spec),
+            sidecar_store,
+            execution_anchor,
+            legacy_receipt_gas_price: false,
+        }
+    }
+
+    /// Selects the legacy signed gas price after the same sidecar checks as the charged price.
+    pub const fn with_legacy_receipt_gas_price(mut self, enabled: bool) -> Self {
+        self.legacy_receipt_gas_price = enabled;
+        self
     }
 
     fn execution_context(
@@ -176,14 +190,15 @@ impl<ChainSpec> TelosReceiptConverter<ChainSpec> {
                 .context_for_transaction(transaction_index)
                 .map_err(TelosReceiptConversionError::from)
                 .map_err(rpc_error)?;
-            let effective_gas_price = input
-                .tx
-                .gas_price()
-                .ok_or_else(|| {
-                    rpc_error(TelosReceiptConversionError::MissingLegacyGasPrice(input.meta.index))
-                })?
-                .min(context.fixed_gas_price);
-            effective_gas_prices.push(effective_gas_price);
+            let signed_gas_price = input.tx.gas_price().ok_or_else(|| {
+                rpc_error(TelosReceiptConversionError::MissingLegacyGasPrice(input.meta.index))
+            })?;
+            let reported_gas_price = if self.legacy_receipt_gas_price {
+                signed_gas_price
+            } else {
+                signed_gas_price.min(context.fixed_gas_price)
+            };
+            effective_gas_prices.push(reported_gas_price);
             transaction_types.push(tx_type);
         }
 
@@ -220,7 +235,22 @@ where
     ChainSpec: EthChainSpec + 'static,
 {
     type RpcReceipt = TransactionReceipt<ReceiptEnvelope<Log>>;
+    type RpcLog = Log;
     type Error = EthApiError;
+
+    fn convert_log(
+        &self,
+        log: Log,
+        receipt: &reth_ethereum_primitives::Receipt,
+        header: &SealedHeader<Header>,
+    ) -> Result<Log, Self::Error> {
+        <EthReceiptConverter<ChainSpec> as ReceiptConverter<EthPrimitives>>::convert_log(
+            &self.inner,
+            log,
+            receipt,
+            header,
+        )
+    }
 
     fn convert_receipts(
         &self,
@@ -232,7 +262,7 @@ where
     fn convert_receipts_with_block(
         &self,
         inputs: Vec<ConvertReceiptInput<'_, EthPrimitives>>,
-        block: &SealedBlock<Block>,
+        block: &RecoveredBlock<Block>,
     ) -> Result<Vec<Self::RpcReceipt>, Self::Error> {
         self.convert_bound(
             inputs,
@@ -447,38 +477,48 @@ mod tests {
         insert_two_transaction_sidecar(store.as_ref(), anchor, block_hash, U256::ZERO);
         let first = legacy_transaction(100);
         let second = legacy_transaction(30);
-        let inputs = vec![
-            ConvertReceiptInput {
-                receipt: receipt(21_000),
-                tx: Recovered::new_unchecked(&first, Address::repeat_byte(0x11)),
-                gas_used: 21_000,
-                next_log_index: 0,
-                meta: TransactionMeta {
-                    tx_hash: B256::repeat_byte(0x31),
-                    index: 0,
-                    block_hash,
-                    block_number: 1,
-                    ..Default::default()
+        let inputs = || {
+            vec![
+                ConvertReceiptInput {
+                    receipt: receipt(21_000),
+                    tx: Recovered::new_unchecked(&first, Address::repeat_byte(0x11)),
+                    gas_used: 21_000,
+                    next_log_index: 0,
+                    meta: TransactionMeta {
+                        tx_hash: B256::repeat_byte(0x31),
+                        index: 0,
+                        block_hash,
+                        block_number: 1,
+                        ..Default::default()
+                    },
                 },
-            },
-            ConvertReceiptInput {
-                receipt: receipt(42_000),
-                tx: Recovered::new_unchecked(&second, Address::repeat_byte(0x12)),
-                gas_used: 21_000,
-                next_log_index: 0,
-                meta: TransactionMeta {
-                    tx_hash: B256::repeat_byte(0x32),
-                    index: 1,
-                    block_hash,
-                    block_number: 1,
-                    ..Default::default()
+                ConvertReceiptInput {
+                    receipt: receipt(42_000),
+                    tx: Recovered::new_unchecked(&second, Address::repeat_byte(0x12)),
+                    gas_used: 21_000,
+                    next_log_index: 0,
+                    meta: TransactionMeta {
+                        tx_hash: B256::repeat_byte(0x32),
+                        index: 1,
+                        block_hash,
+                        block_number: 1,
+                        ..Default::default()
+                    },
                 },
-            },
-        ];
+            ]
+        };
 
-        let receipts = converter.convert_receipts(inputs).unwrap();
+        let receipts = converter.convert_receipts(inputs()).unwrap();
         assert_eq!(receipts[0].effective_gas_price, 7);
         assert_eq!(receipts[1].effective_gas_price, 30);
+
+        let legacy =
+            converter.with_legacy_receipt_gas_price(true).convert_receipts(inputs()).unwrap();
+        assert_eq!(legacy[0].effective_gas_price, 100);
+        assert_eq!(legacy[1].effective_gas_price, 30);
+        for (canonical, legacy) in receipts.iter().zip(legacy) {
+            assert_eq!(canonical.inner, legacy.inner);
+        }
     }
 
     #[test]

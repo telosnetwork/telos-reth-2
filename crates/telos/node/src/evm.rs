@@ -3,7 +3,8 @@
 use crate::{
     block::{TelosBlockAssembler, TelosBlockExecutionCtx, TelosBlockExecutorFactory},
     engine::recover_telos_sender,
-    execution::{TelosBlockExecutionSchedule, TelosEvmFactory, TelosScheduleError, TelosTxEnv},
+    evm2_adapter::TelosExecutorFactory,
+    execution::{TelosBlockExecutionSchedule, TelosScheduleError},
     sidecar::{
         validate_accepted_sidecar_continuity, validate_sidecar_continuity,
         ProviderTelosSidecarStore, TelosChainIdentity, TelosExecutionAnchor, TelosExecutionSidecar,
@@ -13,24 +14,23 @@ use crate::{
 
 use alloy_consensus::{Header, EMPTY_ROOT_HASH};
 use alloy_eips::Decodable2718;
-use alloy_evm::{block::BlockExecutionResult, eth::EthBlockExecutionCtx, FromRecoveredTx};
-use alloy_primitives::{Bytes, B256};
+use alloy_primitives::{Bytes, B256, U256};
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
 use reth_evm::{
-    eth::spec::EthExecutorSpec, execute::WithTxEnv, ConfigureEngineEvm, ConfigureEvm, EvmEnvFor,
-    ExecutableTxIterator, ExecutionCtxFor, ExecutionReconciliation, NextBlockEnvAttributes,
+    ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutionCtxFor,
+    NextBlockEnvAttributes,
 };
-use reth_evm_ethereum::EthEvmConfig;
+use reth_evm_ethereum::{EthBlockExecutionCtx, EthEvmConfig, ExecutableRecoveredTx};
+use reth_execution_types::BlockExecutionResult;
 use reth_node_api::{FullNodeTypes, NodeTypes};
 use reth_node_builder::{components::ExecutorBuilder, BuilderContext};
 use reth_primitives_traits::{Recovered, SealedBlock, SealedHeader, SignedTransaction, TxTy};
 use reth_storage_errors::any::AnyError;
 use reth_telos_rpc_engine_api::{
-    compare::reconcile_state_diffs, convert_receipts, payload::TelosExecutionData,
-    structs::TelosExecutionMetadataV3, validate_extra_fields_for_payload,
+    payload::TelosExecutionData, structs::TelosExecutionMetadataV3,
+    validate_extra_fields_for_payload,
 };
-use revm::{database::State, Database};
 use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 /// Telos EVM configuration failed before execution could start.
@@ -100,11 +100,6 @@ pub enum TelosEvmConfigError {
         "Telos rejects EIP-7928 block access lists; native sidecars require sequential execution"
     )]
     BlockAccessListUnsupported,
-    /// Telos cannot authenticate native execution context for an uncommitted pending state.
-    #[error(
-        "Telos RPC simulation against an uncommitted pending block is unsupported; use latest or an exact canonical block"
-    )]
-    PendingRpcSimulationUnsupported,
     /// Locally generated receipts differ from the authenticated Telos receipt record.
     #[error("local receipts do not match the authenticated receipts for block {0}")]
     ReceiptMismatch(B256),
@@ -125,7 +120,7 @@ pub enum TelosEvmConfigError {
 /// Telos wrapper around the stock Ethereum EVM configuration.
 #[derive(Clone)]
 pub struct TelosEvmConfig<C> {
-    inner: EthEvmConfig<C, TelosEvmFactory>,
+    inner: EthEvmConfig<C, TelosExecutorFactory>,
     executor_factory: TelosBlockExecutorFactory<C>,
     block_assembler: TelosBlockAssembler,
     sidecar_store: Arc<dyn TelosSidecarStore>,
@@ -148,7 +143,7 @@ impl<C> TelosEvmConfig<C> {
         execution_anchor: TelosExecutionAnchor,
     ) -> Self {
         Self {
-            inner: EthEvmConfig::new_with_evm_factory(chain_spec.clone(), TelosEvmFactory),
+            inner: EthEvmConfig::new_with_evm_factory(chain_spec.clone(), TelosExecutorFactory),
             executor_factory: TelosBlockExecutorFactory::new(chain_spec),
             block_assembler: TelosBlockAssembler,
             sidecar_store,
@@ -211,7 +206,7 @@ impl<C> TelosEvmConfig<C> {
             .map_err(|_| TelosScheduleError::ExecutionBaseFeeOverflow.into())
     }
 
-    fn validate_execution_result(
+    pub(crate) fn validate_execution_result(
         block_hash: B256,
         expected_gas_used: u64,
         expected_receipts: &[Receipt],
@@ -386,7 +381,7 @@ impl<C> TelosEvmConfig<C> {
 
 impl<C> ConfigureEvm for TelosEvmConfig<C>
 where
-    C: EthExecutorSpec + EthChainSpec<Header = Header> + Hardforks + 'static,
+    C: EthereumHardforks + EthChainSpec<Header = Header> + Hardforks + 'static,
 {
     type Primitives = EthPrimitives;
     type Error = TelosEvmConfigError;
@@ -412,7 +407,7 @@ where
                 .execution
                 .as_ref()
                 .ok_or(TelosEvmConfigError::MissingExecutionMetadata)?;
-            env.block_env.basefee = Self::execution_base_fee(execution)?;
+            env.block.basefee = U256::from(Self::execution_base_fee(execution)?);
         }
         Ok(env)
     }
@@ -428,7 +423,10 @@ where
     fn context_for_block<'a>(
         &self,
         block: &'a SealedBlock<Block>,
-    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
+    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error>
+    where
+        Self: 'a,
+    {
         let sidecar = self.durable_sidecar_for_block(block)?;
         self.block_execution_context(self.inner.context_for_block(block)?, sidecar)
     }
@@ -452,99 +450,11 @@ where
             .map_err(reth_execution_errors::BlockExecutionError::other)?;
         Ok(Recovered::new_unchecked(transaction, signer))
     }
-
-    fn reconcile_block_execution<DB>(
-        &self,
-        block: &SealedBlock<Block>,
-        state: &mut State<DB>,
-        result: &mut BlockExecutionResult<Receipt>,
-    ) -> Result<ExecutionReconciliation, reth_execution_errors::BlockExecutionError>
-    where
-        DB: revm::Database,
-    {
-        let sidecar = self
-            .durable_sidecar_for_block(block)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        let extra_fields = &sidecar.envelope().extra_fields;
-        let receipts = extra_fields.receipts.as_deref().ok_or_else(|| {
-            reth_execution_errors::BlockExecutionError::msg("missing validated receipts")
-        })?;
-        let receipts = convert_receipts(receipts)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        Self::validate_execution_result(
-            block.hash(),
-            sidecar.envelope().gas_used,
-            &receipts,
-            result,
-        )
-        .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        let report = reconcile_state_diffs(state, extra_fields)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        Ok(if report.is_empty() {
-            ExecutionReconciliation::Unchanged
-        } else {
-            ExecutionReconciliation::Reconciled
-        })
-    }
-
-    fn requires_rpc_transaction_context(&self) -> bool {
-        true
-    }
-
-    fn apply_rpc_transaction_context(
-        &self,
-        block: &SealedBlock<Block>,
-        transaction_boundary: usize,
-        pending: bool,
-        tx_env: &mut TelosTxEnv,
-    ) -> Result<(), Self::Error> {
-        if pending {
-            return Err(TelosEvmConfigError::PendingRpcSimulationUnsupported)
-        }
-
-        if block.header().number == self.execution_anchor.parent_block_number {
-            if block.hash() != self.execution_anchor.parent_block_hash {
-                return Err(TelosEvmConfigError::StoredBlockBindingMismatch {
-                    block_hash: block.hash(),
-                    field: "anchor_hash",
-                    expected: self.execution_anchor.parent_block_hash.to_string(),
-                    actual: block.hash().to_string(),
-                })
-            }
-            let transaction_count = block.body().transactions.len();
-            if transaction_boundary != transaction_count {
-                return Err(TelosScheduleError::TransactionIndex {
-                    index: transaction_boundary,
-                    transaction_count,
-                }
-                .into())
-            }
-            let fixed_gas_price = u128::try_from(self.execution_anchor.starting_gas_price)
-                .map_err(|_| TelosScheduleError::GasPriceOverflow { boundary: 0 })?;
-            tx_env.context = Some(crate::execution::TelosExecutionContext {
-                fixed_gas_price,
-                revision: self.execution_anchor.starting_revision,
-                first_new_address: None,
-            });
-            return Ok(())
-        }
-
-        let sidecar = self.durable_sidecar_for_block(block)?;
-        let execution = sidecar
-            .envelope()
-            .extra_fields
-            .execution
-            .as_ref()
-            .ok_or(TelosEvmConfigError::MissingExecutionMetadata)?;
-        let schedule = TelosBlockExecutionSchedule::from_metadata(execution)?;
-        tx_env.context = Some(schedule.context_for_boundary(transaction_boundary)?);
-        Ok(())
-    }
 }
 
 impl<C> ConfigureEngineEvm<TelosExecutionData> for TelosEvmConfig<C>
 where
-    C: EthExecutorSpec + EthChainSpec<Header = Header> + Hardforks + 'static,
+    C: EthereumHardforks + EthChainSpec<Header = Header> + Hardforks + 'static,
 {
     fn evm_env_for_payload(
         &self,
@@ -552,7 +462,7 @@ where
     ) -> Result<EvmEnvFor<Self>, Self::Error> {
         let execution = self.validate_payload_metadata(payload)?;
         let mut env = self.inner.evm_env_for_payload(&payload.inner)?;
-        env.block_env.basefee = Self::execution_base_fee(execution)?;
+        env.block.basefee = U256::from(Self::execution_base_fee(execution)?);
         Ok(env)
     }
 
@@ -566,7 +476,7 @@ where
                 .execution
                 .as_ref()
                 .ok_or(TelosEvmConfigError::MissingExecutionMetadata)?;
-            env.block_env.basefee = Self::execution_base_fee(execution)?;
+            env.block.basefee = U256::from(Self::execution_base_fee(execution)?);
         }
         Ok(env)
     }
@@ -595,7 +505,10 @@ where
     fn context_for_engine_block<'a>(
         &self,
         block: &'a SealedBlock<Block>,
-    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
+    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error>
+    where
+        Self: 'a,
+    {
         let sidecar = self.durable_sidecar_for_engine_block(block)?;
         self.block_execution_context(self.inner.context_for_block(block)?, sidecar)
     }
@@ -604,109 +517,18 @@ where
         &self,
         payload: &TelosExecutionData,
     ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
-        let sidecar = self.durable_sidecar_for_payload(payload)?;
-        let execution = sidecar
-            .envelope()
-            .extra_fields
-            .execution
-            .as_ref()
-            .ok_or(TelosEvmConfigError::MissingExecutionMetadata)?;
-        let schedule = Arc::new(TelosBlockExecutionSchedule::from_metadata(execution)?);
-        let txs =
-            payload.inner.payload.transactions().iter().cloned().enumerate().collect::<Vec<_>>();
-        let convert = move |(transaction_index, encoded): (usize, Bytes)| {
+        self.durable_sidecar_for_payload(payload)?;
+        let txs = payload.inner.payload.transactions().clone();
+        let convert = |encoded: Bytes| {
             let tx = TxTy::<Self::Primitives>::decode_2718_exact(encoded.as_ref())
                 .map_err(AnyError::new)?;
             let signer = recover_telos_sender(&tx).map_err(AnyError::new)?;
-            let context =
-                schedule.context_for_transaction(transaction_index).map_err(AnyError::new)?;
-            let tx_env = TelosTxEnv::from_recovered_tx(&tx, signer).with_telos_context(context);
-            Ok::<_, AnyError>(WithTxEnv::new((tx_env, tx.with_signer(signer))))
+            Ok::<_, AnyError>(ExecutableRecoveredTx::new(tx.with_signer(signer)))
         };
         Ok((txs, convert))
     }
 
-    fn reconcile_payload_execution<DB>(
-        &self,
-        payload: &TelosExecutionData,
-        state: &mut State<DB>,
-        result: &mut BlockExecutionResult<Receipt>,
-    ) -> Result<ExecutionReconciliation, reth_execution_errors::BlockExecutionError>
-    where
-        DB: Database,
-    {
-        validate_extra_fields_for_payload(
-            &payload.extra_fields,
-            payload.inner.payload.transactions().len(),
-            payload.inner.payload.as_v1().gas_used,
-            payload.inner.payload.as_v1().base_fee_per_gas,
-            payload.inner.payload.block_hash(),
-            payload.inner.parent_hash(),
-        )
-        .map_err(reth_execution_errors::BlockExecutionError::other)?;
-
-        let receipts = payload.extra_fields.receipts.as_deref().ok_or_else(|| {
-            reth_execution_errors::BlockExecutionError::msg("missing validated receipts")
-        })?;
-        let receipts = convert_receipts(receipts)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        Self::validate_execution_result(
-            payload.inner.payload.block_hash(),
-            payload.inner.payload.as_v1().gas_used,
-            &receipts,
-            result,
-        )
-        .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        let report = reconcile_state_diffs(state, &payload.extra_fields)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-
-        Ok(if report.is_empty() {
-            ExecutionReconciliation::Unchanged
-        } else {
-            ExecutionReconciliation::Reconciled
-        })
-    }
-
-    fn reconcile_engine_block_execution<DB>(
-        &self,
-        block: &SealedBlock<Block>,
-        state: &mut State<DB>,
-        result: &mut BlockExecutionResult<Receipt>,
-    ) -> Result<ExecutionReconciliation, reth_execution_errors::BlockExecutionError>
-    where
-        DB: Database,
-    {
-        let sidecar = self
-            .durable_sidecar_for_engine_block(block)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        let extra_fields = &sidecar.envelope().extra_fields;
-        let receipts = extra_fields.receipts.as_deref().ok_or_else(|| {
-            reth_execution_errors::BlockExecutionError::msg("missing validated receipts")
-        })?;
-        let receipts = convert_receipts(receipts)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        Self::validate_execution_result(
-            block.hash(),
-            sidecar.envelope().gas_used,
-            &receipts,
-            result,
-        )
-        .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        let report = reconcile_state_diffs(state, extra_fields)
-            .map_err(reth_execution_errors::BlockExecutionError::other)?;
-        Ok(if report.is_empty() {
-            ExecutionReconciliation::Unchanged
-        } else {
-            ExecutionReconciliation::Reconciled
-        })
-    }
-
-    fn state_root_matches(
-        &self,
-        _payload: Option<&TelosExecutionData>,
-        _computed: B256,
-        expected: B256,
-    ) -> bool {
+    fn state_root_matches(&self, _computed: B256, expected: B256) -> bool {
         // Both Engine payloads and sidecar-gated stored blocks carry Telos's historical placeholder
         // root. Stored execution cannot reach this check without an exact durable sidecar.
         expected == EMPTY_ROOT_HASH
@@ -730,7 +552,7 @@ impl TelosExecutorBuilder {
 impl<Types, Node> ExecutorBuilder<Node> for TelosExecutorBuilder
 where
     Types: NodeTypes<
-        ChainSpec: Hardforks + EthExecutorSpec + EthereumHardforks + EthChainSpec,
+        ChainSpec: Hardforks + EthereumHardforks + EthChainSpec<Header = Header>,
         Primitives = EthPrimitives,
     >,
     Node: FullNodeTypes<Types = Types>,
@@ -759,18 +581,19 @@ mod tests {
     };
     use alloy_consensus::{BlockBody, SignableTransaction, TxLegacy, TxType};
     use alloy_genesis::Genesis;
-    use alloy_primitives::{Address, Signature, TxKind, U256};
+    use alloy_primitives::{hex, keccak256, Address, Log, Signature, TxKind, U256};
     use alloy_rpc_types_engine::ExecutionPayloadV1;
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, InMemoryDB},
+    };
     use reth_chainspec::{Chain, ChainSpec};
-    use reth_evm::block::BlockExecutor;
+    use reth_evm::{BlockExecutor, BlockExecutorFactory};
     use reth_primitives_traits::{Block as _, RecoveredBlock};
     use reth_telos_rpc_engine_api::structs::{
-        TelosEngineApiExtraFields, TelosExecutionChange, TelosExecutionMetadataV3,
-        TelosExtraFieldReceipt, TelosReceiptType, TELOS_EXECUTION_METADATA_VERSION,
-    };
-    use revm::{
-        database::{CacheDB, EmptyDB},
-        state::AccountInfo,
+        TelosAccountTableRow, TelosEngineApiExtraFields, TelosExecutionChange,
+        TelosExecutionMetadataV3, TelosExtraFieldReceipt, TelosReceiptType,
+        TELOS_EXECUTION_METADATA_VERSION,
     };
 
     fn empty_payload() -> ExecutionPayloadV1 {
@@ -794,6 +617,7 @@ mod tests {
 
     fn chain_three_transaction(
         sender: Address,
+        recipient: Address,
         nonce: u64,
     ) -> reth_ethereum_primitives::TransactionSigned {
         let mut s = [0u8; 32];
@@ -802,8 +626,8 @@ mod tests {
             chain_id: Some(3),
             nonce,
             gas_price: 100,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::repeat_byte(0x44)),
+            gas_limit: 25_000,
+            to: TxKind::Call(recipient),
             ..Default::default()
         }
         .into_signed(Signature::new(U256::MAX, U256::from_be_bytes(s), false))
@@ -878,25 +702,13 @@ mod tests {
             anchor,
         );
         let computed = B256::repeat_byte(0x11);
-        let payload = TelosExecutionData::from(alloy_rpc_types_engine::ExecutionData {
-            payload: empty_payload().into(),
-            sidecar: alloy_rpc_types_engine::ExecutionPayloadSidecar::none(),
-        });
         assert!(ConfigureEngineEvm::<TelosExecutionData>::state_root_matches(
             &config,
-            Some(&payload),
-            computed,
-            EMPTY_ROOT_HASH,
-        ));
-        assert!(ConfigureEngineEvm::<TelosExecutionData>::state_root_matches(
-            &config,
-            None,
             computed,
             EMPTY_ROOT_HASH,
         ));
         assert!(!ConfigureEngineEvm::<TelosExecutionData>::state_root_matches(
             &config,
-            None,
             computed,
             B256::repeat_byte(0x22),
         ));
@@ -971,41 +783,29 @@ mod tests {
         let config = TelosEvmConfig::new(chain_spec, store, anchor);
 
         let initial_zero_balance = U256::from(0x23fd_d711_b3cc_6713_u64);
-        let mut database = CacheDB::<EmptyDB>::default();
+        let mut database = InMemoryDB::default();
         database.insert_account_info(
-            Address::ZERO,
+            &Address::ZERO,
             AccountInfo { balance: initial_zero_balance, ..Default::default() },
         );
-        let mut state = State::builder().with_database(database).with_bundle_update().build();
         let env = <TelosEvmConfig<ChainSpec> as ConfigureEngineEvm<TelosExecutionData>>::
             evm_env_for_payload(&config, &payload)
             .unwrap();
         let ctx = <TelosEvmConfig<ChainSpec> as ConfigureEngineEvm<TelosExecutionData>>::
             context_for_payload(&config, &payload)
             .unwrap();
-        let evm = config.evm_with_env(&mut state, env);
-        let mut executor = config.create_executor(evm, ctx);
+        let evm = config.block_executor_factory().evm_with_env(database, env);
+        let mut executor = config.block_executor_factory().create_executor(evm, ctx);
         executor.apply_pre_execution_changes().unwrap();
-        let (evm, mut result) = executor.finish().unwrap();
-        drop(evm);
-
-        let reconciliation = <TelosEvmConfig<ChainSpec> as ConfigureEngineEvm<
-            TelosExecutionData,
-        >>::reconcile_payload_execution(
-            &config, &payload, &mut state, &mut result
-        )
-        .unwrap();
-        assert_eq!(reconciliation, ExecutionReconciliation::Unchanged);
-        assert!(result.receipts.is_empty());
-        assert_eq!(result.gas_used, 0);
-        assert_eq!(state.basic(Address::ZERO).unwrap().unwrap().balance, initial_zero_balance);
+        let output = executor.finish().unwrap();
+        assert!(output.result.receipts.is_empty());
+        assert_eq!(output.result.gas_used, 0);
+        assert!(output.state.state().is_empty());
     }
 
     #[test]
     fn stored_block_replay_uses_embedded_senders_and_zero_based_sidecar_schedule() {
-        let chain_spec = Arc::new(
-            ChainSpec::builder().chain(Chain::from_id(40)).genesis(Genesis::default()).build(),
-        );
+        let chain_spec = TELOS_MAINNET.clone();
         let chain = TelosChainIdentity { chain_id: 40, genesis_hash: chain_spec.genesis_hash() };
         let parent_hash = B256::repeat_byte(0x10);
         let anchor = TelosExecutionAnchor {
@@ -1018,24 +818,45 @@ mod tests {
         };
         let first_sender = Address::repeat_byte(0x11);
         let second_sender = Address::repeat_byte(0x22);
+        let contract = Address::repeat_byte(0x44);
+        let log_bytecode = Bytes::from_static(&hex!("60006000a000"));
+        let log = Log::new_unchecked(contract, Vec::new(), Bytes::new());
+        // Two PUSH1s and LOG0 with zero-length data add 381 gas to the first transaction.
+        let first_gas = 21_381;
+        let second_gas = 21_000;
+        let block_gas = first_gas + second_gas;
         let transactions = vec![
-            chain_three_transaction(first_sender, 0),
-            chain_three_transaction(second_sender, 0),
+            chain_three_transaction(first_sender, contract, 0),
+            chain_three_transaction(second_sender, Address::repeat_byte(0x55), 0),
         ];
         let block = Block {
             header: Header {
                 parent_hash,
                 number: 1,
                 gas_limit: 1_000_000,
-                gas_used: 42_000,
+                gas_used: block_gas,
                 ..Default::default()
             },
             body: BlockBody { transactions, ..Default::default() },
         }
         .seal_slow();
         let block_hash = block.hash();
+        let expected_first_balance = U256::from(10_000_000 - first_gas * 2);
+        let expected_second_balance = U256::from(10_000_000 - second_gas * 2);
         let fields = TelosEngineApiExtraFields {
-            statediffs_account: Some(Vec::new()),
+            statediffs_account: Some(
+                [(first_sender, expected_first_balance), (second_sender, expected_second_balance)]
+                    .into_iter()
+                    .map(|(address, balance)| TelosAccountTableRow {
+                        address,
+                        nonce: 1,
+                        balance,
+                        account: String::new(),
+                        code: Bytes::new(),
+                        removed: false,
+                    })
+                    .collect(),
+            ),
             statediffs_accountstate: Some(Vec::new()),
             execution: Some(TelosExecutionMetadataV3 {
                 version: TELOS_EXECUTION_METADATA_VERSION,
@@ -1054,26 +875,25 @@ mod tests {
                 TelosExtraFieldReceipt {
                     tx_type: TelosReceiptType::Name("Legacy".to_string()),
                     success: true,
-                    cumulative_gas_used: 21_000,
-                    logs: Vec::new(),
+                    cumulative_gas_used: first_gas,
+                    logs: vec![log.clone()],
                 },
                 TelosExtraFieldReceipt {
                     tx_type: TelosReceiptType::Name("Legacy".to_string()),
                     success: true,
-                    cumulative_gas_used: 42_000,
+                    cumulative_gas_used: block_gas,
                     logs: Vec::new(),
                 },
             ]),
             ..Default::default()
         };
         let sidecar =
-            TelosExecutionSidecar::new(chain, 1, block_hash, parent_hash, 2, 42_000, fields)
+            TelosExecutionSidecar::new(chain, 1, block_hash, parent_hash, 2, block_gas, fields)
                 .unwrap();
         let store = Arc::new(InMemoryTelosSidecarStore::new(chain));
         store.put_pending(&sidecar).unwrap();
         store.mark_dispatched(block_hash, sidecar.digest()).unwrap();
         let config = TelosEvmConfig::new(chain_spec, store.clone(), anchor);
-        assert!(config.requires_rpc_transaction_context());
 
         assert!(matches!(
             config.evm_env(block.header()),
@@ -1083,106 +903,57 @@ mod tests {
             <TelosEvmConfig<ChainSpec> as ConfigureEngineEvm<TelosExecutionData>>::
                 evm_env_for_engine_block(&config, block.header())
                 .unwrap()
-                .block_env
+                .block
                 .basefee,
-            1
+            U256::from(1)
         );
         <TelosEvmConfig<ChainSpec> as ConfigureEngineEvm<TelosExecutionData>>::
             context_for_engine_block(&config, &block)
             .unwrap();
 
         store.mark_accepted(block_hash, sidecar.digest()).unwrap();
-        assert_eq!(config.evm_env(block.header()).unwrap().block_env.basefee, 1);
+        assert_eq!(config.evm_env(block.header()).unwrap().block.basefee, U256::from(1));
 
-        let mut database = CacheDB::<EmptyDB>::default();
+        let mut database = InMemoryDB::default();
         for sender in [first_sender, second_sender] {
             database.insert_account_info(
-                sender,
+                &sender,
                 AccountInfo { balance: U256::from(10_000_000), ..Default::default() },
             );
         }
-        let mut state = State::builder().with_database(database).with_bundle_update().build();
+        database.insert_account_info(
+            &contract,
+            AccountInfo {
+                code_hash: keccak256(&log_bytecode),
+                code: Some(Bytecode::new_raw(log_bytecode)),
+                ..Default::default()
+            },
+        );
         let recovered = RecoveredBlock::new_sealed(
             block,
             vec![Address::repeat_byte(0xaa), Address::repeat_byte(0xbb)],
         );
 
-        let mut boundary_tx = TelosTxEnv::default();
-        config
-            .apply_rpc_transaction_context(recovered.sealed_block(), 1, false, &mut boundary_tx)
-            .unwrap();
-        assert_eq!(boundary_tx.fixed_gas_price(), Some(2));
-
-        let mut post_block_tx = TelosTxEnv::default();
-        config
-            .apply_rpc_transaction_context(recovered.sealed_block(), 2, false, &mut post_block_tx)
-            .unwrap();
-        assert_eq!(post_block_tx.fixed_gas_price(), Some(7));
-
-        let mut invalid_tx = TelosTxEnv::default();
-        assert!(matches!(
-            config.apply_rpc_transaction_context(
-                recovered.sealed_block(),
-                3,
-                false,
-                &mut invalid_tx
-            ),
-            Err(TelosEvmConfigError::Schedule(TelosScheduleError::ExecutionBoundary {
-                boundary: 3,
-                transaction_count: 2
-            }))
-        ));
-        assert!(invalid_tx.context.is_none());
-
-        assert!(matches!(
-            config.apply_rpc_transaction_context(
-                recovered.sealed_block(),
-                2,
-                true,
-                &mut invalid_tx
-            ),
-            Err(TelosEvmConfigError::PendingRpcSimulationUnsupported)
-        ));
-
-        let missing_block = Block {
-            header: Header {
-                parent_hash: block_hash,
-                number: 2,
-                gas_limit: 1_000_000,
-                ..Default::default()
-            },
-            body: BlockBody::default(),
-        }
-        .seal_slow();
-        assert!(matches!(
-            config.apply_rpc_transaction_context(&missing_block, 0, false, &mut invalid_tx),
-            Err(TelosEvmConfigError::MissingDurableSidecar(hash)) if hash == missing_block.hash()
-        ));
-
-        let wrong_anchor_block = Block {
-            header: Header { number: 0, ..Default::default() },
-            body: BlockBody::default(),
-        }
-        .seal_slow();
-        assert!(matches!(
-            config.apply_rpc_transaction_context(&wrong_anchor_block, 0, false, &mut invalid_tx),
-            Err(TelosEvmConfigError::StoredBlockBindingMismatch { field: "anchor_hash", .. })
-        ));
-
-        let mut executor = config.executor_for_block(&mut state, recovered.sealed_block()).unwrap();
+        let mut executor = config.executor_for_block(database, recovered.sealed_block()).unwrap();
         executor.apply_pre_execution_changes().unwrap();
         for transaction in recovered.transactions_recovered() {
             executor.execute_transaction(transaction).unwrap();
         }
-        let (evm, result) = executor.finish().unwrap();
-        drop(evm);
+        let output = executor.finish().unwrap();
 
-        assert_eq!(result.gas_used, 42_000);
-        let expected_balance = U256::from(10_000_000 - 21_000 * 2);
-        assert_eq!(state.basic(first_sender).unwrap().unwrap().balance, expected_balance);
-        assert_eq!(state.basic(second_sender).unwrap().unwrap().balance, expected_balance);
-        assert!(state.basic(Address::repeat_byte(0xaa)).unwrap().is_none());
-        assert!(state.basic(Address::repeat_byte(0xbb)).unwrap().is_none());
-        assert!(state.basic(Address::ZERO).unwrap().is_none());
+        assert_eq!(output.result.gas_used, block_gas);
+        assert_eq!(output.result.receipts[0].logs, vec![log]);
+        assert!(output.result.receipts[1].logs.is_empty());
+        assert_eq!(
+            output.state.account(&first_sender).unwrap().info.as_ref().unwrap().balance,
+            expected_first_balance
+        );
+        assert_eq!(
+            output.state.account(&second_sender).unwrap().info.as_ref().unwrap().balance,
+            expected_second_balance
+        );
+        assert!(output.state.account(&Address::repeat_byte(0xaa)).is_none());
+        assert!(output.state.account(&Address::repeat_byte(0xbb)).is_none());
+        assert!(output.state.account(&Address::ZERO).is_none());
     }
 }

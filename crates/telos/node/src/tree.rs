@@ -1,7 +1,6 @@
 //! Telos engine-tree validation wiring.
 
 use crate::engine::TelosEngineValidatorBuilder;
-use reth_chain_state::StateTrieOverlayManager;
 use reth_chainspec::EthChainSpec;
 use reth_evm::ConfigureEngineEvm;
 use reth_node_api::{
@@ -9,8 +8,9 @@ use reth_node_api::{
 };
 use reth_node_builder::{
     invalid_block_hook::InvalidBlockHookExt,
-    rpc::{BasicEngineValidator, ChangesetCache, EngineValidatorBuilder, PayloadValidatorBuilder},
+    rpc::{BasicEngineValidator, EngineValidatorBuilder, PayloadValidatorBuilder},
 };
+use reth_storage_overlay::OverlayManager;
 use std::sync::Arc;
 
 /// Builds the Telos engine-tree validator with a reconciliation-safe state-root strategy.
@@ -41,8 +41,7 @@ where
         self,
         ctx: &AddOnsContext<'_, Node>,
         tree_config: TreeConfig,
-        changeset_cache: ChangesetCache,
-        state_trie_overlays: StateTrieOverlayManager<PrimitivesTy<Node::Types>>,
+        overlay_manager: OverlayManager<PrimitivesTy<Node::Types>>,
     ) -> eyre::Result<Self::EngineValidator> {
         let validator = TelosEngineValidatorBuilder.build(ctx).await?;
         let data_dir = ctx.config.datadir.clone().resolve_datadir(ctx.config.chain.chain());
@@ -55,8 +54,7 @@ where
             validator,
             reconciliation_safe_tree_config(tree_config),
             invalid_block_hook,
-            changeset_cache,
-            state_trie_overlays,
+            overlay_manager,
             ctx.node.task_executor().clone(),
         ))
     }

@@ -1,8 +1,8 @@
 # Telos execution architecture
 
 This repository is a Telos execution client built from the unmodified Git history of upstream
-Reth. The initial baseline is Reth `v2.4.1` at
-`8eb210175687c9f0c889a3b6795c16781d830e3a`. The `upstream` Git remote must continue to point to
+Reth. The upstream baseline is Reth `v2.12.1` at
+`749867fecaafa39bdc1b176976df0cee2c8f8f37`. The `upstream` Git remote must continue to point to
 `https://github.com/paradigmxyz/reth` so every Telos release can be audited against an exact Reth
 release.
 
@@ -110,10 +110,9 @@ Every candidate must also complete the [compatibility matrix](./compatibility.md
 restore-tested Reth Storage V2 snapshot is an explicit launch prerequisite.
 
 The client also has an explicit
-[Telos EVM execution-compatibility gate](./execution-compatibility.md). The revm 41 port is present;
-the canonical capability may be enabled for exact qualification, but production eligibility comes
-only from a signed release record proving live companion ingestion, restart/reorg behavior, and
-finalized parity. Historical replay and diagnostic RPC have a separate gate that remains closed
+[Telos EVM execution-compatibility gate](./execution-compatibility.md). An isolated build may enable the canonical gate for exact qualification. Production eligibility
+requires a signed release record covering live companion ingestion, restart and reorg behavior,
+and finalized parity. Historical replay and diagnostic RPC have a separate gate that remains closed
 after canonical forward execution is qualified.
 
 The bootstrap database is sparse. Public historical RPC therefore uses the

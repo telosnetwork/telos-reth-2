@@ -4,7 +4,6 @@ use crate::{
     args::TelosArgs,
     engine::TelosEngineValidatorBuilder,
     evm::TelosExecutorBuilder,
-    execution::TelosTxEnvConverter,
     receipt::TelosReceiptConverter,
     rpc::TelosEngineApiBuilder,
     sidecar::{
@@ -20,7 +19,7 @@ use reth_engine_local::LocalPayloadAttributesBuilder;
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_engine_primitives::{EthBuiltPayload, EthPayloadAttributes};
 use reth_ethereum_primitives::EthPrimitives;
-use reth_evm::{eth::spec::EthExecutorSpec, ConfigureEvm};
+use reth_evm::ConfigureEvm;
 use reth_network::EthNetworkPrimitives;
 use reth_node_api::{FullNodeComponents, HeaderTy, PayloadAttributesBuilder, PrimitivesTy};
 use reth_node_builder::{
@@ -28,7 +27,7 @@ use reth_node_builder::{
         BasicPayloadServiceBuilder, ComponentsBuilder, ConsensusBuilder, NoopNetworkBuilder,
     },
     node::{FullNodeTypes, NodeTypes},
-    rpc::{EthApiBuilder, EthApiCtx, Identity, RpcAddOns},
+    rpc::{EthApiBuilder, EthApiCtx, Identity, RpcAddOns, RpcNodeCoreFor},
     BuilderContext, DebugNode, Node, NodeAdapter,
 };
 use reth_node_ethereum::node::{EthereumPayloadBuilder, EthereumPoolBuilder};
@@ -95,7 +94,9 @@ impl TelosNode {
     where
         N: FullNodeTypes<
             Types: NodeTypes<
-                ChainSpec: Hardforks + EthereumHardforks + EthExecutorSpec,
+                ChainSpec: Hardforks
+                               + EthereumHardforks
+                               + EthChainSpec<Header = alloy_consensus::Header>,
                 Primitives = EthPrimitives,
             >,
         >,
@@ -158,21 +159,27 @@ type TelosRpcConverterFor<N> = RpcConverter<
     (),
     (),
     (),
-    TelosTxEnvConverter,
 >;
 
-type TelosEthApiFor<N> = EthApi<N, TelosRpcConverterFor<N>>;
+type TelosEthApiFor<N> = EthApi<RpcNodeCoreFor<N>, TelosRpcConverterFor<N>>;
 
 /// Builds the Ethereum-compatible RPC surface with Telos' transaction environment converter.
 #[derive(Debug, Default)]
 pub struct TelosEthApiBuilder {
     execution_anchor: Option<TelosExecutionAnchor>,
+    legacy_receipt_gas_price: bool,
 }
 
 impl TelosEthApiBuilder {
     /// Creates an RPC builder bound to the trusted execution-sidecar anchor.
     pub const fn new(execution_anchor: TelosExecutionAnchor) -> Self {
-        Self { execution_anchor: Some(execution_anchor) }
+        Self { execution_anchor: Some(execution_anchor), legacy_receipt_gas_price: false }
+    }
+
+    /// Selects the legacy signed gas price for RPC receipts.
+    pub const fn with_legacy_receipt_gas_price(mut self, enabled: bool) -> Self {
+        self.legacy_receipt_gas_price = enabled;
+        self
     }
 }
 
@@ -206,12 +213,10 @@ where
         execution_anchor.validate_for_chain(chain)?;
         let sidecar_store: Arc<dyn TelosSidecarStore> =
             Arc::new(ProviderTelosSidecarStore::new(ctx.components.provider().clone(), chain));
-        let converter = RpcConverter::new(TelosReceiptConverter::new(
-            chain_spec,
-            sidecar_store,
-            execution_anchor,
-        ))
-        .with_tx_env_converter(TelosTxEnvConverter);
+        let converter = RpcConverter::new(
+            TelosReceiptConverter::new(chain_spec, sidecar_store, execution_anchor)
+                .with_legacy_receipt_gas_price(self.legacy_receipt_gas_price),
+        );
         Ok(ctx.eth_api_builder().with_rpc_converter(converter).build())
     }
 }
@@ -245,7 +250,8 @@ where
 
     fn add_ons(&self) -> Self::AddOns {
         RpcAddOns::new(
-            TelosEthApiBuilder::new(self.execution_anchor),
+            TelosEthApiBuilder::new(self.execution_anchor)
+                .with_legacy_receipt_gas_price(self.args.legacy_receipt_gas_price),
             TelosEngineValidatorBuilder,
             TelosEngineApiBuilder::new(TelosEngineValidatorBuilder, self.execution_anchor),
             TelosEngineTreeValidatorBuilder,

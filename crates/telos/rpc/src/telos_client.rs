@@ -561,7 +561,7 @@ impl TelosClient {
         // eth_sendRawTransaction — forward to Telos native.
         let forward_client = self.clone();
         module
-            .register_async_method("eth_sendRawTransaction", move |params, _ctx, _ext| {
+            .register_async_method("eth_sendRawTransaction", move |params, _ctx| {
                 let client = forward_client.clone();
                 async move {
                     let (bytes,): (Bytes,) = params.parse().map_err(|e| {
@@ -587,7 +587,7 @@ impl TelosClient {
         // eth_gasPrice — read from eosio.evm config table on-chain (cached).
         let gas_client = self.clone();
         module
-            .register_async_method("eth_gasPrice", move |_params, _ctx, _ext| {
+            .register_async_method("eth_gasPrice", move |_params, _ctx| {
                 let client = gas_client.clone();
                 async move {
                     match client.get_gas_price().await {
@@ -608,12 +608,9 @@ impl TelosClient {
         // eth_maxPriorityFeePerGas — Telos has no priority-fee market; mirror canonical RPC.
         let max_priority_fee_per_gas = self.inner.max_priority_fee_per_gas;
         module
-            .register_async_method(
-                "eth_maxPriorityFeePerGas",
-                move |_params, _ctx, _ext| async move {
-                    Ok::<U256, ErrorObject<'static>>(max_priority_fee_per_gas)
-                },
-            )
+            .register_async_method("eth_maxPriorityFeePerGas", move |_params, _ctx| async move {
+                Ok::<U256, ErrorObject<'static>>(max_priority_fee_per_gas)
+            })
             .map_err(|e| ErrorObject::owned(-32603, format!("register method: {e}"), None::<()>))?;
 
         Ok(module)
@@ -917,7 +914,6 @@ mod tests {
     use alloy_consensus::{SignableTransaction, TxEip2930, TxLegacy};
     use alloy_eips::Encodable2718;
     use alloy_primitives::{b256, bytes, hex, Signature, TxKind};
-    use jsonrpsee::core::EmptyServerParams;
     #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -932,7 +928,7 @@ mod tests {
                 ram_payer: 0,
                 contract_account: 0,
                 action_name: 0,
-                secret_key: SecretKey::from_slice(&[7u8; 32]).unwrap(),
+                secret_key: SecretKey::from_secret_bytes([7u8; 32]).unwrap(),
                 http_client: reqwest::Client::new(),
                 expected_evm_chain_id,
                 expected_native_chain_id,
@@ -987,8 +983,15 @@ mod tests {
     async fn forwarder_module_returns_the_configured_network_priority_fee() {
         for (chain_id, expected) in [(40, 500_000_000_000u64), (41, 1_000_000_000u64)] {
             let module = client_for_network(chain_id).build_forwarder_module().unwrap();
-            let observed: U256 =
-                module.call("eth_maxPriorityFeePerGas", EmptyServerParams::new()).await.unwrap();
+            let (response, _) = module
+                .raw_json_request(
+                    r#"{"jsonrpc":"2.0","method":"eth_maxPriorityFeePerGas","id":1}"#,
+                    1,
+                )
+                .await
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let observed: U256 = serde_json::from_value(response["result"].clone()).unwrap();
             assert_eq!(observed, U256::from(expected));
         }
     }

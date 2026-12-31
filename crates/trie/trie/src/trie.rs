@@ -7,13 +7,13 @@ use crate::{
         StateRootProgress, StorageRootProgress,
     },
     stats::TrieTracker,
-    trie_cursor::{TrieCursor, TrieCursorFactory, TrieStorageCursor},
+    trie_cursor::{TrieCursor, TrieCursorFactory, TrieCursorIter, TrieStorageCursor},
     updates::{StorageTrieUpdates, TrieUpdates},
     walker::TrieWalker,
     HashBuilder, Nibbles, TRIE_ACCOUNT_RLP_MAX_SIZE,
 };
 use alloy_consensus::EMPTY_ROOT_HASH;
-use alloy_primitives::{keccak256, Address, B256, U256};
+use alloy_primitives::{keccak256, map::B256Map, Address, B256, U256};
 use alloy_rlp::{BufMut, Encodable};
 use alloy_trie::proof::AddedRemovedKeys;
 use reth_execution_errors::{StateRootError, StorageRootError};
@@ -22,7 +22,7 @@ use tracing::{debug, instrument, trace, Span};
 
 /// The default updates after which root algorithms should return intermediate progress rather than
 /// finishing the computation.
-const DEFAULT_INTERMEDIATE_THRESHOLD: u64 = 100_000;
+pub(crate) const DEFAULT_INTERMEDIATE_THRESHOLD: u64 = 100_000;
 
 #[cfg(feature = "metrics")]
 use crate::metrics::{StateRootMetrics, TrieRootMetrics};
@@ -36,6 +36,8 @@ pub struct StateRoot<T, H> {
     pub hashed_cursor_factory: H,
     /// A set of prefix sets that have changed.
     pub prefix_sets: TriePrefixSets,
+    /// Whether every child under a branch whose path matches the prefix set should be walked.
+    walk_all_changed_branch_children: bool,
     /// Previous intermediate state.
     previous_state: Option<IntermediateStateRootState>,
     /// The number of updates after which the intermediate progress should be returned.
@@ -56,6 +58,7 @@ impl<T, H> StateRoot<T, H> {
             trie_cursor_factory,
             hashed_cursor_factory,
             prefix_sets: TriePrefixSets::default(),
+            walk_all_changed_branch_children: false,
             previous_state: None,
             threshold: DEFAULT_INTERMEDIATE_THRESHOLD,
             #[cfg(feature = "metrics")]
@@ -66,6 +69,15 @@ impl<T, H> StateRoot<T, H> {
     /// Set the prefix sets.
     pub fn with_prefix_sets(mut self, prefix_sets: TriePrefixSets) -> Self {
         self.prefix_sets = prefix_sets;
+        self
+    }
+
+    /// Configures the state root walker to visit all children of changed branch paths.
+    ///
+    /// When updates are retained, also removes stored descendants hidden by a changed branch's
+    /// tree mask. Regenerated branch updates take precedence over these deletions.
+    pub const fn with_walk_all_changed_branch_children(mut self, enabled: bool) -> Self {
+        self.walk_all_changed_branch_children = enabled;
         self
     }
 
@@ -93,6 +105,7 @@ impl<T, H> StateRoot<T, H> {
             trie_cursor_factory: self.trie_cursor_factory,
             hashed_cursor_factory,
             prefix_sets: self.prefix_sets,
+            walk_all_changed_branch_children: self.walk_all_changed_branch_children,
             threshold: self.threshold,
             previous_state: self.previous_state,
             #[cfg(feature = "metrics")]
@@ -106,6 +119,7 @@ impl<T, H> StateRoot<T, H> {
             trie_cursor_factory,
             hashed_cursor_factory: self.hashed_cursor_factory,
             prefix_sets: self.prefix_sets,
+            walk_all_changed_branch_children: self.walk_all_changed_branch_children,
             threshold: self.threshold,
             previous_state: self.previous_state,
             #[cfg(feature = "metrics")]
@@ -183,6 +197,7 @@ where
                 account_root_state.walker_stack,
                 self.prefix_sets.account_prefix_set,
             )
+            .with_walk_all_changed_branch_children(self.walk_all_changed_branch_children)
             .with_deletions_retained(retain_updates);
             let account_node_iter = TrieNodeIter::state_trie(walker, hashed_account_cursor)
                 .with_last_hashed_key(account_root_state.last_hashed_key);
@@ -213,19 +228,20 @@ where
                         Some(self.trie_cursor_factory.storage_trie_cursor(hashed_address)?);
                 }
 
-                let storage_result = StorageRoot::<T, H>::calculate_with_cursors(
-                    StorageRootCalculation {
-                        hashed_address,
-                        prefix_set: self
-                            .prefix_sets
-                            .storage_prefix_sets
-                            .get(&hashed_address)
-                            .cloned()
-                            .unwrap_or_default(),
-                        previous_state: Some(storage_state.state),
-                        threshold: remaining_threshold,
-                        retain_updates,
-                    },
+                let storage_result = StorageRootCalculation {
+                    hashed_address,
+                    prefix_set: self
+                        .prefix_sets
+                        .storage_prefix_sets
+                        .get(&hashed_address)
+                        .cloned()
+                        .unwrap_or_default(),
+                    previous_state: Some(storage_state.state),
+                    walk_all_changed_branch_children: self.walk_all_changed_branch_children,
+                    threshold: remaining_threshold,
+                    retain_updates,
+                }
+                .calculate(
                     storage_trie_cursor.as_mut().expect("storage trie cursor is initialized"),
                     hashed_storage_cursor.as_mut().expect("hashed storage cursor is initialized"),
                     #[cfg(feature = "metrics")]
@@ -253,7 +269,8 @@ where
             // no intermediate state, create new hash builder and node iter for state root
             // calculation
             let hash_builder = HashBuilder::default().with_updates(retain_updates);
-            let walker = TrieWalker::state_trie(trie_cursor, self.prefix_sets.account_prefix_set)
+            let walker = TrieWalker::state_trie(trie_cursor, self.prefix_sets.account_prefix_set)?
+                .with_walk_all_changed_branch_children(self.walk_all_changed_branch_children)
                 .with_deletions_retained(retain_updates);
             let node_iter = TrieNodeIter::state_trie(walker, hashed_account_cursor);
             (hash_builder, node_iter)
@@ -284,19 +301,20 @@ where
                             Some(self.trie_cursor_factory.storage_trie_cursor(hashed_address)?);
                     }
 
-                    let storage_result = StorageRoot::<T, H>::calculate_with_cursors(
-                        StorageRootCalculation {
-                            hashed_address,
-                            prefix_set: self
-                                .prefix_sets
-                                .storage_prefix_sets
-                                .get(&hashed_address)
-                                .cloned()
-                                .unwrap_or_default(),
-                            previous_state: None,
-                            threshold: remaining_threshold,
-                            retain_updates,
-                        },
+                    let storage_result = StorageRootCalculation {
+                        hashed_address,
+                        prefix_set: self
+                            .prefix_sets
+                            .storage_prefix_sets
+                            .get(&hashed_address)
+                            .cloned()
+                            .unwrap_or_default(),
+                        previous_state: None,
+                        walk_all_changed_branch_children: self.walk_all_changed_branch_children,
+                        threshold: remaining_threshold,
+                        retain_updates,
+                    }
+                    .calculate(
                         storage_trie_cursor.as_mut().expect("storage trie cursor is initialized"),
                         hashed_storage_cursor
                             .as_mut()
@@ -337,9 +355,28 @@ where
 
         let root = hash_builder.root();
 
+        let mut destroyed_storage_trie_nodes = B256Map::default();
+        if retain_updates && !self.prefix_sets.destroyed_accounts.is_empty() {
+            let mut storage_trie_cursor = match storage_trie_cursor {
+                Some(cursor) => cursor,
+                None => self.trie_cursor_factory.storage_trie_cursor(B256::ZERO)?,
+            };
+
+            for hashed_address in &self.prefix_sets.destroyed_accounts {
+                storage_trie_cursor.set_hashed_address(*hashed_address);
+                let nodes = TrieCursorIter::new(&mut storage_trie_cursor)
+                    .map(|node| node.map(|(path, _)| path))
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                if !nodes.is_empty() {
+                    destroyed_storage_trie_nodes.insert(*hashed_address, nodes);
+                }
+            }
+        }
+
         let removed_keys = account_node_iter.walker.take_removed_keys();
         let StateRootContext { mut trie_updates, hashed_entries_walked, .. } = storage_ctx;
-        trie_updates.finalize(hash_builder, removed_keys, self.prefix_sets.destroyed_accounts);
+        trie_updates.finalize(hash_builder, removed_keys, destroyed_storage_trie_nodes);
 
         let stats = tracker.finish();
 
@@ -494,6 +531,8 @@ pub struct StorageRoot<T, H> {
     pub hashed_address: B256,
     /// The set of storage slot prefixes that have changed.
     pub prefix_set: PrefixSet,
+    /// Whether every child under a branch whose path matches the prefix set should be walked.
+    walk_all_changed_branch_children: bool,
     /// Previous intermediate state.
     previous_state: Option<IntermediateRootState>,
     /// The number of updates after which the intermediate progress should be returned.
@@ -535,6 +574,7 @@ impl<T, H> StorageRoot<T, H> {
             hashed_cursor_factory,
             hashed_address,
             prefix_set,
+            walk_all_changed_branch_children: false,
             previous_state: None,
             threshold: DEFAULT_INTERMEDIATE_THRESHOLD,
             #[cfg(feature = "metrics")]
@@ -545,6 +585,15 @@ impl<T, H> StorageRoot<T, H> {
     /// Set the changed prefixes.
     pub fn with_prefix_set(mut self, prefix_set: PrefixSet) -> Self {
         self.prefix_set = prefix_set;
+        self
+    }
+
+    /// Configures the storage root walker to visit all children of changed branch paths.
+    ///
+    /// When updates are retained, also removes stored descendants hidden by a changed branch's
+    /// tree mask. Regenerated branch updates take precedence over these deletions.
+    pub const fn with_walk_all_changed_branch_children(mut self, enabled: bool) -> Self {
+        self.walk_all_changed_branch_children = enabled;
         self
     }
 
@@ -573,6 +622,7 @@ impl<T, H> StorageRoot<T, H> {
             hashed_cursor_factory,
             hashed_address: self.hashed_address,
             prefix_set: self.prefix_set,
+            walk_all_changed_branch_children: self.walk_all_changed_branch_children,
             previous_state: self.previous_state,
             threshold: self.threshold,
             #[cfg(feature = "metrics")]
@@ -587,6 +637,7 @@ impl<T, H> StorageRoot<T, H> {
             hashed_cursor_factory: self.hashed_cursor_factory,
             hashed_address: self.hashed_address,
             prefix_set: self.prefix_set,
+            walk_all_changed_branch_children: self.walk_all_changed_branch_children,
             previous_state: self.previous_state,
             threshold: self.threshold,
             #[cfg(feature = "metrics")]
@@ -649,6 +700,7 @@ where
             hashed_cursor_factory,
             hashed_address,
             prefix_set,
+            walk_all_changed_branch_children,
             previous_state,
             threshold,
             #[cfg(feature = "metrics")]
@@ -659,14 +711,15 @@ where
             hashed_cursor_factory.hashed_storage_cursor(hashed_address)?;
         let mut storage_trie_cursor = trie_cursor_factory.storage_trie_cursor(hashed_address)?;
 
-        Self::calculate_with_cursors(
-            StorageRootCalculation {
-                hashed_address,
-                prefix_set,
-                previous_state,
-                threshold,
-                retain_updates,
-            },
+        StorageRootCalculation {
+            hashed_address,
+            prefix_set,
+            previous_state,
+            walk_all_changed_branch_children,
+            threshold,
+            retain_updates,
+        }
+        .calculate(
             &mut storage_trie_cursor,
             &mut hashed_storage_cursor,
             #[cfg(feature = "metrics")]
@@ -691,6 +744,7 @@ where
             trie_cursor_factory,
             hashed_address,
             prefix_set,
+            walk_all_changed_branch_children,
             previous_state,
             threshold,
             #[cfg(feature = "metrics")]
@@ -700,25 +754,38 @@ where
 
         let mut storage_trie_cursor = trie_cursor_factory.storage_trie_cursor(hashed_address)?;
 
-        Self::calculate_with_cursors(
-            StorageRootCalculation {
-                hashed_address,
-                prefix_set,
-                previous_state,
-                threshold,
-                retain_updates,
-            },
+        StorageRootCalculation {
+            hashed_address,
+            prefix_set,
+            previous_state,
+            walk_all_changed_branch_children,
+            threshold,
+            retain_updates,
+        }
+        .calculate(
             &mut storage_trie_cursor,
             hashed_storage_cursor,
             #[cfg(feature = "metrics")]
             &metrics,
         )
     }
+}
 
+/// Parameters for a storage root calculation using pre-created cursors.
+pub(crate) struct StorageRootCalculation {
+    pub(crate) hashed_address: B256,
+    pub(crate) prefix_set: PrefixSet,
+    pub(crate) previous_state: Option<IntermediateRootState>,
+    pub(crate) walk_all_changed_branch_children: bool,
+    pub(crate) threshold: u64,
+    pub(crate) retain_updates: bool,
+}
+
+impl StorageRootCalculation {
     /// Walks the hashed storage table entries for a given address and calculates the storage root
     /// using pre-created cursors. The cursors will be repositioned to the given hashed address.
-    fn calculate_with_cursors<TC, HC>(
-        calculation: StorageRootCalculation,
+    pub(crate) fn calculate<TC, HC>(
+        self,
         trie_cursor: &mut TC,
         hashed_storage_cursor: &mut HC,
         #[cfg(feature = "metrics")] metrics: &TrieRootMetrics,
@@ -727,22 +794,26 @@ where
         TC: TrieStorageCursor,
         HC: HashedStorageCursor<Value = U256>,
     {
-        let StorageRootCalculation {
+        let Self {
             hashed_address,
             prefix_set,
             previous_state,
+            walk_all_changed_branch_children,
             threshold,
             retain_updates,
-        } = calculation;
+        } = self;
         hashed_storage_cursor.set_hashed_address(hashed_address);
 
-        // short circuit on empty storage
-        if hashed_storage_cursor.is_storage_empty()? {
-            Span::current().record("storage_root", format!("{EMPTY_ROOT_HASH:?}"));
+        // Empty storage only needs to be walked when changed prefixes must produce trie updates.
+        if previous_state.is_none() &&
+            (!retain_updates || prefix_set.is_empty()) &&
+            hashed_storage_cursor.is_storage_empty()?
+        {
+            Span::current().record("storage_root", tracing::field::debug(EMPTY_ROOT_HASH));
             return Ok(StorageRootProgress::Complete(
                 EMPTY_ROOT_HASH,
                 0,
-                StorageTrieUpdates::deleted(),
+                StorageTrieUpdates::default(),
             ))
         }
 
@@ -759,6 +830,7 @@ where
                     state.walker_stack,
                     prefix_set,
                 )
+                .with_walk_all_changed_branch_children(walk_all_changed_branch_children)
                 .with_deletions_retained(retain_updates);
                 let node_iter = TrieNodeIter::storage_trie(walker, hashed_storage_cursor)
                     .with_last_hashed_key(state.last_hashed_key);
@@ -766,7 +838,8 @@ where
             }
             None => {
                 let hash_builder = HashBuilder::default().with_updates(retain_updates);
-                let walker = TrieWalker::storage_trie(trie_cursor, prefix_set)
+                let walker = TrieWalker::storage_trie(trie_cursor, prefix_set)?
+                    .with_walk_all_changed_branch_children(walk_all_changed_branch_children)
                     .with_deletions_retained(retain_updates);
                 let node_iter = TrieNodeIter::storage_trie(walker, hashed_storage_cursor);
                 (hash_builder, node_iter)
@@ -814,7 +887,7 @@ where
         }
 
         let root = hash_builder.root();
-        Span::current().record("storage_root", format!("{root:?}"));
+        Span::current().record("storage_root", tracing::field::debug(root));
 
         let removed_keys = storage_node_iter.walker.take_removed_keys();
         trie_updates.finalize(hash_builder, removed_keys);
@@ -837,15 +910,6 @@ where
         let storage_slots_walked = stats.leaves_added() as usize;
         Ok(StorageRootProgress::Complete(root, storage_slots_walked, trie_updates))
     }
-}
-
-/// Parameters for a storage root calculation using pre-created cursors.
-struct StorageRootCalculation {
-    hashed_address: B256,
-    prefix_set: PrefixSet,
-    previous_state: Option<IntermediateRootState>,
-    threshold: u64,
-    retain_updates: bool,
 }
 
 /// Trie type for differentiating between various trie calculations.

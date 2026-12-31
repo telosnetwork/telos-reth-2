@@ -37,15 +37,17 @@ const TELOS_ENGINE_MODULE_METHODS: [&str; 3] =
     ["engine_exchangeCapabilities", "engine_forkchoiceUpdatedV1", "engine_newPayloadV1"];
 
 /// Stock Engine methods that must not remain callable on the authenticated Telos endpoint.
-const UNSUPPORTED_TELOS_ENGINE_METHODS: [&str; 23] = [
+const UNSUPPORTED_TELOS_ENGINE_METHODS: [&str; 26] = [
     "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
     "engine_forkchoiceUpdatedV4",
+    "engine_forkchoiceUpdatedV5",
     "engine_getBlobsV1",
     "engine_getBlobsV2",
     "engine_getBlobsV3",
     "engine_getBlobsV4",
     "engine_getClientVersionV1",
+    "engine_getInclusionListV1",
     "engine_getPayloadBodiesByHashV1",
     "engine_getPayloadBodiesByHashV2",
     "engine_getPayloadBodiesByRangeV1",
@@ -61,6 +63,7 @@ const UNSUPPORTED_TELOS_ENGINE_METHODS: [&str; 23] = [
     "engine_newPayloadV3",
     "engine_newPayloadV4",
     "engine_newPayloadV5",
+    "engine_newPayloadV6",
 ];
 
 /// Type-erased Telos Engine API module.
@@ -150,7 +153,7 @@ where
                 eyre::bail!("stock {method} handler was not registered");
             }
         }
-        module.register_async_method("engine_newPayloadV1", move |params, _ctx, _ext| {
+        module.register_async_method("engine_newPayloadV1", move |params, _ctx| {
             let engine = new_payload_handler.clone();
             let sidecar_store = new_payload_store.clone();
             let task_executor = new_payload_executor.clone();
@@ -231,7 +234,7 @@ where
             }
         })?;
 
-        module.register_async_method("engine_forkchoiceUpdatedV1", move |params, _ctx, _ext| {
+        module.register_async_method("engine_forkchoiceUpdatedV1", move |params, _ctx| {
             let engine = forkchoice_handler.clone();
             let sidecar_store = forkchoice_store.clone();
             let task_executor = forkchoice_executor.clone();
