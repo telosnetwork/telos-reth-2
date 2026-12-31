@@ -2771,7 +2771,7 @@ mod tests {
     fn test_replace_configured_reports_no_transport() {
         let mut modules = TransportRpcModules::default();
         let mut other_module = RpcModule::new(());
-        other_module.register_method("something", |_, _, _| "fails").unwrap();
+        other_module.register_method("something", |_, _| "fails").unwrap();
 
         assert!(!modules.replace_configured(other_module).unwrap());
     }
@@ -2834,7 +2834,7 @@ mod tests {
         let mut modules =
             TransportRpcModules { config, http: Some(RpcModule::new(())), ws: None, ipc: None };
         let mut forwarder = RpcModule::new(());
-        forwarder.register_method("eth_sendRawTransaction", |_, _, _| "forwarded").unwrap();
+        forwarder.register_method("eth_sendRawTransaction", |_, _| "forwarded").unwrap();
 
         modules.add_or_replace_if_module_configured(RethRpcModule::Eth, forwarder).unwrap();
 
