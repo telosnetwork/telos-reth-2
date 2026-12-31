@@ -104,6 +104,23 @@ one bounded `eth_getBalance` call for its first address at the same block refere
 historical hash cannot produce a false success. A well-formed backend JSON-RPC error is returned
 with the original client request ID; malformed backend error objects fail as router errors.
 
+## Legacy RPC compatibility
+
+Set `TELOS_RPC_ROUTER_COMPATIBILITY_FORWARDER_URL` to the existing loopback Telos RPC
+when the live node has no configured native transaction forwarder or authenticated simulation.
+In this mode, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_sendRawTransaction`
+use that existing forwarder. Current-state simulation resolves the requested block on the live
+node, verifies its hash on the archive, and calls the archive with an EIP-1898 canonical block
+hash. For moving block tags, the router briefly waits for the archive to reach that same
+block. It confirms that both backends still see the same hash before returning the result.
+`pending` simulation requires a local simulation backend and is rejected in this mode.
+Historical simulation continues to use the retained-history backend.
+
+For beta clients that depend on the incumbent's receipt format, start the live node with
+`--telos.legacy-receipt-gas-price`. The flag reports the signed gas price in JSON-RPC receipts
+after the usual execution-sidecar validation. Without the flag, the node reports the charged
+price derived from the native gas-price cap. The flag affects receipt presentation only.
+
 ## Install and run side by side
 
 Install and activate the router from the same signed platform archive as the execution binary,

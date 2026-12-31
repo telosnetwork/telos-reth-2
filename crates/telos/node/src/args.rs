@@ -39,6 +39,10 @@ pub struct TelosArgs {
     /// Ask the native Telos API to retry submitted transactions until they enter a block.
     #[arg(long = "telos.transaction-retry", default_value_t = false)]
     pub transaction_retry: bool,
+
+    /// Report the legacy signed gas price in JSON-RPC receipts for older Telos clients.
+    #[arg(long = "telos.legacy-receipt-gas-price", default_value_t = false)]
+    pub legacy_receipt_gas_price: bool,
 }
 
 impl Default for TelosArgs {
@@ -51,6 +55,7 @@ impl Default for TelosArgs {
             signer_key_file: None,
             gas_cache_seconds: 8,
             transaction_retry: false,
+            legacy_receipt_gas_price: false,
         }
     }
 }
