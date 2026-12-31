@@ -3366,7 +3366,7 @@ mod tests {
                 .with_blocks_per_file(BLOCKS_PER_FILE)
                 .with_genesis_block_number(GENESIS)
                 .build()?;
-        assert_eq!(sf_ro.account_block_changeset(GENESIS)?, vec![change]);
+        assert_eq!(crate::ChangeSetReader::account_block_changeset(&sf_ro, GENESIS)?, vec![change]);
         assert_eq!(
             sf_ro.get_lowest_range(StaticFileSegment::AccountChangeSets),
             Some(SegmentRangeInclusive::new(GENESIS, GENESIS))

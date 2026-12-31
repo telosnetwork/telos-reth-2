@@ -1,7 +1,6 @@
 use crate::{
     providers::{
-        NodeTypesForProvider, ProviderNodeTypes, RocksDBBuilder, StaticFileProvider,
-        StaticFileProviderBuilder,
+        NodeTypesForProvider, ProviderNodeTypes, RocksDBBuilder, StaticFileProviderBuilder,
     },
     HashingWriter, ProviderFactory, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     TrieWriter,
@@ -97,9 +96,10 @@ pub fn create_test_provider_factory_with_genesis_block_number(
 pub fn create_test_provider_factory_with_node_types<N: NodeTypesForProvider>(
     chain_spec: Arc<N::ChainSpec>,
 ) -> ProviderFactory<NodeTypesWithDBAdapter<N, Arc<TempDatabase<DatabaseEnv>>>> {
+    let genesis_block_number = chain_spec.genesis().number.unwrap_or_default();
     create_test_provider_factory_with_node_types_and_genesis(
         chain_spec,
-        0,
+        genesis_block_number,
         OverlayManager::default(),
     )
 }
@@ -118,8 +118,6 @@ fn create_test_provider_factory_with_node_types_and_genesis<N: NodeTypesForProvi
 
     // Create static_files directory
     std::fs::create_dir_all(&static_files_path).expect("failed to create static_files dir");
-    let genesis_block_number = chain_spec.genesis().number.unwrap_or_default();
-
     // Create database with the datadir path so TempDatabase cleans up everything on drop
     let db = reth_db::test_utils::create_test_rw_db_with_datadir(&datadir_path);
 

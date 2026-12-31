@@ -1139,10 +1139,16 @@ fn plan_snapshot_changeset_reset<N: NodePrimitives>(
     let expected_block_start = static_file_provider.find_fixed_range(segment, block).start();
 
     if let Some(highest_block) = highest_block {
-        if highest_block > block {
-            return Err(ProviderError::other(std::io::Error::other(format!(
-                "refusing state import at block {block}: {segment} is already at block {highest_block}"
-            ))))
+        // An existing changeset at the import height is replaceable only for the synthetic
+        // genesis block. A later height is already part of the stored chain.
+        if highest_block > block ||
+            (highest_block == block && block != static_file_provider.genesis_block_number())
+        {
+            return Err(ProviderError::UnexpectedStaticFileBlockNumber(
+                segment,
+                block,
+                highest_block.saturating_add(1),
+            ))
         }
 
         if highest_block == block {
@@ -2068,12 +2074,14 @@ mod tests {
                 serde_json::to_string(&GenesisAccountWithAddress {
                     genesis_account: account.clone(),
                     address: *address,
+                    bytecode_hash: None,
                 })
                 .unwrap()
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let collector = parse_accounts(input.as_bytes(), EtlConfig::new(None, 128)).unwrap();
+        let collector =
+            parse_accounts_with_policy(input.as_bytes(), EtlConfig::new(None, 128), false).unwrap();
         dump_state(collector, &factory, 10).unwrap();
 
         let storage_of = |address: &Address| -> Vec<(B256, U256)> {
@@ -2280,7 +2288,8 @@ mod tests {
         let input = br#"{"address":"0x0000000000000000000000000000000000000002","balance":"0x5","storage":{"0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000004"}}
 "#;
         let factory = init_unaligned_v2_genesis();
-        let collector = parse_accounts(&input[..], EtlConfig::new(None, 128)).unwrap();
+        let collector =
+            parse_accounts_with_policy(&input[..], EtlConfig::new(None, 128), false).unwrap();
         dump_state(collector, &factory, UNALIGNED_GENESIS).unwrap();
 
         let static_files = factory.static_file_provider();
@@ -2375,16 +2384,15 @@ mod tests {
             writer.commit().unwrap();
         }
 
-        let collector = parse_accounts(&[][..], EtlConfig::new(None, 128)).unwrap();
+        let collector =
+            parse_accounts_with_policy(&[][..], EtlConfig::new(None, 128), false).unwrap();
         let result = dump_state(collector, &factory, UNALIGNED_GENESIS);
-        assert!(matches!(
-            result.unwrap_err().downcast_ref::<ProviderError>(),
-            Some(ProviderError::UnexpectedStaticFileBlockNumber(
-                StaticFileSegment::StorageChangeSets,
-                _,
-                _
-            ))
-        ));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "refusing to replace non-empty {storage_segment} at state-import block {UNALIGNED_GENESIS}: 1 changes"
+            )
+        );
         assert_eq!(
             static_files.get_lowest_range_start(StaticFileSegment::AccountChangeSets),
             Some(UNALIGNED_GENESIS)
@@ -2609,10 +2617,14 @@ mod tests {
         static_files.initialize_index().unwrap();
 
         let error = reset_pre_snapshot_changeset_segments(&static_files, block).unwrap_err();
-        assert!(
-            error.to_string().contains("expected the sole range to be anchor-only"),
-            "unexpected reset error: {error}"
-        );
+        assert!(matches!(
+            error,
+            ProviderError::UnexpectedStaticFileBlockNumber(
+                StaticFileSegment::AccountChangeSets,
+                10,
+                11
+            )
+        ));
 
         for segment in [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
         {
