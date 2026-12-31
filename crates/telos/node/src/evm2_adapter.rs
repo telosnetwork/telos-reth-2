@@ -191,7 +191,7 @@ fn execute(
         },
     };
     let gas = output.gas();
-    Ok(TxResult::<TelosEvmTypes> {
+    let result = TxResult::<TelosEvmTypes> {
         status: output.is_success(),
         total_gas_spent: gas.total_gas_spent(),
         state_gas_spent: gas.state_gas_spent_final(),
@@ -200,9 +200,13 @@ fn execute(
         stop,
         output: output.output().cloned().unwrap_or_default(),
         created_address: output.created_address(),
-        logs: output.into_logs(),
         ..Default::default()
-    })
+    };
+    // EVM2 takes receipt logs from its journal when it finalizes the transaction.
+    for log in output.into_logs() {
+        req.host.log(log);
+    }
+    Ok(result)
 }
 
 fn record_state(state: &mut State<'_>, changes: revm::state::EvmState) -> HandlerResult<()> {

@@ -581,15 +581,19 @@ mod tests {
     };
     use alloy_consensus::{BlockBody, SignableTransaction, TxLegacy, TxType};
     use alloy_genesis::Genesis;
-    use alloy_primitives::{Address, Signature, TxKind, U256};
+    use alloy_primitives::{hex, keccak256, Address, Log, Signature, TxKind, U256};
     use alloy_rpc_types_engine::ExecutionPayloadV1;
-    use evm2::evm::{AccountInfo, InMemoryDB};
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, InMemoryDB},
+    };
     use reth_chainspec::{Chain, ChainSpec};
     use reth_evm::{BlockExecutor, BlockExecutorFactory};
     use reth_primitives_traits::{Block as _, RecoveredBlock};
     use reth_telos_rpc_engine_api::structs::{
-        TelosEngineApiExtraFields, TelosExecutionChange, TelosExecutionMetadataV3,
-        TelosExtraFieldReceipt, TelosReceiptType, TELOS_EXECUTION_METADATA_VERSION,
+        TelosAccountTableRow, TelosEngineApiExtraFields, TelosExecutionChange,
+        TelosExecutionMetadataV3, TelosExtraFieldReceipt, TelosReceiptType,
+        TELOS_EXECUTION_METADATA_VERSION,
     };
 
     fn empty_payload() -> ExecutionPayloadV1 {
@@ -613,6 +617,7 @@ mod tests {
 
     fn chain_three_transaction(
         sender: Address,
+        recipient: Address,
         nonce: u64,
     ) -> reth_ethereum_primitives::TransactionSigned {
         let mut s = [0u8; 32];
@@ -621,8 +626,8 @@ mod tests {
             chain_id: Some(3),
             nonce,
             gas_price: 100,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::repeat_byte(0x44)),
+            gas_limit: 25_000,
+            to: TxKind::Call(recipient),
             ..Default::default()
         }
         .into_signed(Signature::new(U256::MAX, U256::from_be_bytes(s), false))
@@ -813,31 +818,39 @@ mod tests {
         };
         let first_sender = Address::repeat_byte(0x11);
         let second_sender = Address::repeat_byte(0x22);
+        let contract = Address::repeat_byte(0x44);
+        let log_bytecode = Bytes::from_static(&hex!("60006000a000"));
+        let log = Log::new_unchecked(contract, Vec::new(), Bytes::new());
+        // Two PUSH1s and LOG0 with zero-length data add 381 gas to the first transaction.
+        let first_gas = 21_381;
+        let second_gas = 21_000;
+        let block_gas = first_gas + second_gas;
         let transactions = vec![
-            chain_three_transaction(first_sender, 0),
-            chain_three_transaction(second_sender, 0),
+            chain_three_transaction(first_sender, contract, 0),
+            chain_three_transaction(second_sender, Address::repeat_byte(0x55), 0),
         ];
         let block = Block {
             header: Header {
                 parent_hash,
                 number: 1,
                 gas_limit: 1_000_000,
-                gas_used: 42_000,
+                gas_used: block_gas,
                 ..Default::default()
             },
             body: BlockBody { transactions, ..Default::default() },
         }
         .seal_slow();
         let block_hash = block.hash();
-        let expected_balance = U256::from(10_000_000 - 21_000 * 2);
+        let expected_first_balance = U256::from(10_000_000 - first_gas * 2);
+        let expected_second_balance = U256::from(10_000_000 - second_gas * 2);
         let fields = TelosEngineApiExtraFields {
             statediffs_account: Some(
-                [first_sender, second_sender]
+                [(first_sender, expected_first_balance), (second_sender, expected_second_balance)]
                     .into_iter()
-                    .map(|address| reth_telos_rpc_engine_api::structs::TelosAccountTableRow {
+                    .map(|(address, balance)| TelosAccountTableRow {
                         address,
                         nonce: 1,
-                        balance: expected_balance,
+                        balance,
                         account: String::new(),
                         code: Bytes::new(),
                         removed: false,
@@ -862,20 +875,20 @@ mod tests {
                 TelosExtraFieldReceipt {
                     tx_type: TelosReceiptType::Name("Legacy".to_string()),
                     success: true,
-                    cumulative_gas_used: 21_000,
-                    logs: Vec::new(),
+                    cumulative_gas_used: first_gas,
+                    logs: vec![log.clone()],
                 },
                 TelosExtraFieldReceipt {
                     tx_type: TelosReceiptType::Name("Legacy".to_string()),
                     success: true,
-                    cumulative_gas_used: 42_000,
+                    cumulative_gas_used: block_gas,
                     logs: Vec::new(),
                 },
             ]),
             ..Default::default()
         };
         let sidecar =
-            TelosExecutionSidecar::new(chain, 1, block_hash, parent_hash, 2, 42_000, fields)
+            TelosExecutionSidecar::new(chain, 1, block_hash, parent_hash, 2, block_gas, fields)
                 .unwrap();
         let store = Arc::new(InMemoryTelosSidecarStore::new(chain));
         store.put_pending(&sidecar).unwrap();
@@ -908,6 +921,14 @@ mod tests {
                 AccountInfo { balance: U256::from(10_000_000), ..Default::default() },
             );
         }
+        database.insert_account_info(
+            &contract,
+            AccountInfo {
+                code_hash: keccak256(&log_bytecode),
+                code: Some(Bytecode::new_raw(log_bytecode)),
+                ..Default::default()
+            },
+        );
         let recovered = RecoveredBlock::new_sealed(
             block,
             vec![Address::repeat_byte(0xaa), Address::repeat_byte(0xbb)],
@@ -920,14 +941,16 @@ mod tests {
         }
         let output = executor.finish().unwrap();
 
-        assert_eq!(output.result.gas_used, 42_000);
+        assert_eq!(output.result.gas_used, block_gas);
+        assert_eq!(output.result.receipts[0].logs, vec![log]);
+        assert!(output.result.receipts[1].logs.is_empty());
         assert_eq!(
             output.state.account(&first_sender).unwrap().info.as_ref().unwrap().balance,
-            expected_balance
+            expected_first_balance
         );
         assert_eq!(
             output.state.account(&second_sender).unwrap().info.as_ref().unwrap().balance,
-            expected_balance
+            expected_second_balance
         );
         assert!(output.state.account(&Address::repeat_byte(0xaa)).is_none());
         assert!(output.state.account(&Address::repeat_byte(0xbb)).is_none());
