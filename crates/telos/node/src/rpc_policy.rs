@@ -29,9 +29,7 @@ pub const TELOS_PUBLIC_ETH_RPC_ALLOWLIST: &[&str] = &[
     "eth_accounts",
     "eth_baseFee",
     "eth_blockNumber",
-    "eth_call",
     "eth_chainId",
-    "eth_estimateGas",
     "eth_gasPrice",
     "eth_getBalance",
     "eth_getBlockByHash",
@@ -81,15 +79,18 @@ pub const TELOS_PUBLIC_WEB3_RPC_ALLOWLIST: &[&str] = &["web3_sha3"];
 /// would therefore not verify against the canonical header even when the returned account values
 /// are correct. Fee history and transaction filling use Ethereum fee-market semantics rather than
 /// the native gas-price schedule, and local transaction submission bypasses the native forwarder.
-pub const TELOS_UNSUPPORTED_RPC_METHODS: [&str; 28] = [
+pub const TELOS_UNSUPPORTED_RPC_METHODS: [&str; 31] = [
     "eth_blobBaseFee",
+    "eth_call",
     "eth_capabilities",
     "eth_coinbase",
     "eth_createAccessList",
+    "eth_estimateGas",
     "eth_feeHistory",
     "eth_fillTransaction",
     "eth_getAccount",
     "eth_getAccountInfo",
+    "eth_getMultiProof",
     "eth_getProof",
     "eth_getTransactionBySenderAndNonce",
     "eth_getWork",
@@ -143,7 +144,7 @@ where
         "eth_subscribe",
         "eth_subscription",
         "eth_unsubscribe",
-        move |params, pending, _ctx, _ext| {
+        move |params, pending, _ctx| {
             let pubsub = pubsub.clone();
             let tasks = tasks.clone();
             async move {
@@ -181,7 +182,7 @@ const fn is_telos_subscription_kind_supported(kind: &SubscriptionKind) -> bool {
 }
 
 /// Authenticated methods outside the minimal Telos companion protocol.
-pub const TELOS_UNSUPPORTED_AUTH_METHODS: [&str; 17] = [
+pub const TELOS_UNSUPPORTED_AUTH_METHODS: [&str; 20] = [
     "engine_getClientVersionV1",
     "eth_blockNumber",
     "eth_call",
@@ -193,6 +194,9 @@ pub const TELOS_UNSUPPORTED_AUTH_METHODS: [&str; 17] = [
     "eth_getBlockReceipts",
     "eth_getCode",
     "eth_getLogs",
+    "eth_getRawTransactionByBlockHashAndIndex",
+    "eth_getRawTransactionByBlockNumberAndIndex",
+    "eth_getMultiProof",
     "eth_getProof",
     "eth_getTransactionReceipt",
     "eth_sendRawTransaction",
@@ -208,8 +212,8 @@ pub const TELOS_FORWARDER_REQUIRED_RPC_METHODS: [&str; 3] =
 /// Replay or synthetic-block methods embedded in otherwise supported RPC namespaces.
 ///
 /// These are removed from both regular transports and the authenticated module while the replay
-/// gate is closed. `eth_call`, `eth_createAccessList`, and `eth_estimateGas` are not in this list
-/// because their historical block context is attached through `ConfigureEvm`.
+/// gate is closed. Calls and gas estimation are also excluded from the supported surface until
+/// the adapter can bind simulations to authenticated execution context.
 pub const REPLAY_UNSAFE_RPC_METHODS: [&str; 8] = [
     "eth_callBundle",
     "eth_callMany",
@@ -478,7 +482,7 @@ mod tests {
     fn authenticated_surface_rejects_unknown_or_missing_methods() {
         let mut module = jsonrpsee::RpcModule::new(());
         for method in TELOS_AUTH_RPC_ALLOWLIST {
-            module.register_method(method, |_, _, _| "ok").unwrap();
+            module.register_method(method, |_, _| "ok").unwrap();
         }
 
         enforce_exact_auth_rpc_surface(&mut module).unwrap();
@@ -487,7 +491,7 @@ mod tests {
             TELOS_AUTH_RPC_ALLOWLIST.into_iter().collect()
         );
 
-        module.register_method("engine_futureMethodV9", |_, _, _| "unsafe").unwrap();
+        module.register_method("engine_futureMethodV9", |_, _| "unsafe").unwrap();
         assert!(enforce_exact_auth_rpc_surface(&mut module).is_err());
         module.remove_method("engine_futureMethodV9");
         module.remove_method("engine_newPayloadV1");
@@ -505,7 +509,7 @@ mod tests {
             .copied()
             .chain(TELOS_PUBLIC_NET_RPC_ALLOWLIST.iter().copied())
         {
-            http.register_method(method, |_, _, _| "ok").unwrap();
+            http.register_method(method, |_, _| "ok").unwrap();
         }
         let mut ws = RpcModule::new(());
         for method in TELOS_PUBLIC_ETH_RPC_ALLOWLIST
@@ -514,7 +518,7 @@ mod tests {
             .chain(TELOS_PUBLIC_ETH_WS_RPC_ALLOWLIST.iter().copied())
             .chain(TELOS_PUBLIC_WEB3_RPC_ALLOWLIST.iter().copied())
         {
-            ws.register_method(method, |_, _, _| "ok").unwrap();
+            ws.register_method(method, |_, _| "ok").unwrap();
         }
         let modules =
             TransportRpcModules::default().with_config(config).with_http(http).with_ws(ws);
@@ -527,9 +531,9 @@ mod tests {
         let config = TransportRpcModuleConfig::default().with_http([RethRpcModule::Net]);
         let mut http = RpcModule::new(());
         for method in TELOS_PUBLIC_NET_RPC_ALLOWLIST.iter().copied() {
-            http.register_method(method, |_, _, _| "ok").unwrap();
+            http.register_method(method, |_, _| "ok").unwrap();
         }
-        http.register_method("eth_futureMethodV9", |_, _, _| "unsafe").unwrap();
+        http.register_method("eth_futureMethodV9", |_, _| "unsafe").unwrap();
         let modules = TransportRpcModules::default().with_config(config).with_http(http);
         assert!(enforce_exact_public_rpc_surface(&modules, false).is_err());
 
@@ -540,7 +544,7 @@ mod tests {
             .copied()
             .filter(|method| !TELOS_FORWARDER_REQUIRED_RPC_METHODS.contains(method))
         {
-            http.register_method(method, |_, _, _| "ok").unwrap();
+            http.register_method(method, |_, _| "ok").unwrap();
         }
         let safe = TransportRpcModules::default().with_config(config).with_http(http);
         enforce_exact_public_rpc_surface(&safe, false).unwrap();

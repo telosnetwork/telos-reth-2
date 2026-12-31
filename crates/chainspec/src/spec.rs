@@ -1,11 +1,9 @@
 pub use alloy_eips::eip1559::BaseFeeParams;
-use alloy_evm::eth::spec::EthExecutorSpec;
 
 use crate::{
     constants::{MAINNET_DEPOSIT_CONTRACT, MAINNET_PRUNE_DELETE_LIMIT},
-    ethereum::SEPOLIA_PARIS_TTD,
     holesky, hoodi, mainnet,
-    mainnet::{MAINNET_PARIS_BLOCK, MAINNET_PARIS_TTD},
+    mainnet::MAINNET_PARIS_BLOCK,
     sepolia,
     sepolia::SEPOLIA_PARIS_BLOCK,
     EthChainSpec,
@@ -41,6 +39,7 @@ use reth_ethereum_forks::{
 };
 use reth_network_peers::{holesky_nodes, hoodi_nodes, mainnet_nodes, sepolia_nodes, NodeRecord};
 use reth_primitives_traits::{sync::LazyLock, BlockHeader, SealedHeader};
+use NamedChain as C;
 
 /// Helper method building a [`Header`] given [`Genesis`] and [`ChainHardforks`].
 pub fn make_genesis_header(genesis: &Genesis, hardforks: &ChainHardforks) -> Header {
@@ -82,11 +81,11 @@ pub fn make_genesis_header(genesis: &Genesis, hardforks: &ChainHardforks) -> Hea
         .active_at_timestamp(genesis.timestamp)
         .then_some(EMPTY_BLOCK_ACCESS_LIST_HASH);
 
-    // If Amsterdam is activated at genesis we set slot number to 0
+    // If Amsterdam is activated at genesis we set slot number to the provided genesis or 0
     let slot_number = hardforks
         .fork(EthereumHardfork::Amsterdam)
         .active_at_timestamp(genesis.timestamp)
-        .then_some(0);
+        .then_some(genesis.slot_number.unwrap_or(0));
 
     Header {
         number: genesis.number.unwrap_or_default(),
@@ -189,10 +188,10 @@ pub static HOLESKY: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             HOLESKY_GENESIS_HASH,
         ),
         genesis,
-        paris_block_and_final_difficulty: Some((0, U256::from(1))),
+        paris_block_and_final_difficulty: Some((0, U256::ONE)),
         hardforks,
         deposit_contract: Some(DepositContract::new(
-            address!("0x4242424242424242424242424242424242424242"),
+            Address::repeat_byte(0x42),
             0,
             b256!("0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"),
         )),
@@ -221,7 +220,7 @@ pub static HOODI: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             HOODI_GENESIS_HASH,
         ),
         genesis,
-        paris_block_and_final_difficulty: Some((0, U256::from(0))),
+        paris_block_and_final_difficulty: Some((0, U256::ZERO)),
         hardforks,
         deposit_contract: Some(DepositContract::new(
             address!("0x00000000219ab540356cBB839Cbe05303d7705Fa"),
@@ -251,7 +250,7 @@ pub static DEV: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
         chain: Chain::dev(),
         genesis_header: SealedHeader::seal_slow(make_genesis_header(&genesis, &hardforks)),
         genesis,
-        paris_block_and_final_difficulty: Some((0, U256::from(0))),
+        paris_block_and_final_difficulty: Some((0, U256::ZERO)),
         hardforks,
         base_fee_params: BaseFeeParamsKind::Constant(BaseFeeParams::ethereum()),
         deposit_contract: None, // TODO: do we even have?
@@ -272,12 +271,7 @@ pub fn create_chain_config(
     let block_num = |fork: EthereumHardfork| hardforks.fork(fork).block_number();
 
     // Helper to extract timestamp from a hardfork condition
-    let timestamp = |fork: EthereumHardfork| -> Option<u64> {
-        match hardforks.fork(fork) {
-            ForkCondition::Timestamp(t) => Some(t),
-            _ => None,
-        }
-    };
+    let timestamp = |fork: EthereumHardfork| hardforks.fork(fork).as_timestamp();
 
     // Extract TTD from Paris fork
     let (terminal_total_difficulty, terminal_total_difficulty_passed) =
@@ -312,6 +306,7 @@ pub fn create_chain_config(
         prague_time: timestamp(EthereumHardfork::Prague),
         osaka_time: timestamp(EthereumHardfork::Osaka),
         amsterdam_time: timestamp(EthereumHardfork::Amsterdam),
+        bogota_time: timestamp(EthereumHardfork::Bogota),
         bpo1_time: timestamp(EthereumHardfork::Bpo1),
         bpo2_time: timestamp(EthereumHardfork::Bpo2),
         bpo3_time: timestamp(EthereumHardfork::Bpo3),
@@ -351,9 +346,7 @@ pub fn blob_params_to_schedule(
     let bpo_forks = EthereumHardfork::bpo_variants();
     for (timestamp, blob_params) in &params.scheduled {
         for bpo_fork in bpo_forks {
-            if let ForkCondition::Timestamp(fork_ts) = hardforks.fork(bpo_fork) &&
-                fork_ts == *timestamp
-            {
+            if hardforks.fork(bpo_fork).as_timestamp() == Some(*timestamp) {
                 schedule.insert(bpo_fork.name().to_lowercase(), *blob_params);
                 break;
             }
@@ -531,7 +524,7 @@ impl<H: BlockHeader> ChainSpec<H> {
             self.genesis.base_fee_per_gas.map(|fee| fee as u64).unwrap_or(INITIAL_BASE_FEE);
 
         // If London is activated at genesis, we set the initial base fee as per EIP-1559.
-        self.hardforks.fork(EthereumHardfork::London).active_at_block(0).then_some(genesis_base_fee)
+        self.is_london_active_at_block(0).then_some(genesis_base_fee)
     }
 
     /// Get the [`BaseFeeParams`] for the chain at the given timestamp.
@@ -581,19 +574,16 @@ impl<H: BlockHeader> ChainSpec<H> {
         // Create an iterator with hardfork, condition, and optional blob metadata
         let hardforks_with_meta = self.hardforks.forks_iter().map(|(fork, condition)| {
             // Generate blob metadata for timestamp-based hardforks that have blob params
-            let metadata = match condition {
-                ForkCondition::Timestamp(timestamp) => {
-                    // Try to get blob params for this timestamp
-                    // This automatically handles all hardforks with blob support
-                    EthChainSpec::blob_params_at_timestamp(self, timestamp).map(|params| {
-                        format!(
-                            "blob: (target: {}, max: {}, fraction: {})",
-                            params.target_blob_count, params.max_blob_count, params.update_fraction
-                        )
-                    })
-                }
-                _ => None,
-            };
+            let metadata = condition.as_timestamp().and_then(|timestamp| {
+                // Try to get blob params for this timestamp
+                // This automatically handles all hardforks with blob support
+                EthChainSpec::blob_params_at_timestamp(self, timestamp).map(|params| {
+                    format!(
+                        "blob: (target: {}, max: {}, fraction: {})",
+                        params.target_blob_count, params.max_blob_count, params.update_fraction
+                    )
+                })
+            });
             (fork, condition, metadata)
         });
 
@@ -780,8 +770,6 @@ impl<H: BlockHeader> ChainSpec<H> {
 
     /// Returns the known bootnode records for the given chain.
     pub fn bootnodes(&self) -> Option<Vec<NodeRecord>> {
-        use NamedChain as C;
-
         match self.chain.try_into().ok()? {
             C::Mainnet => Some(mainnet_nodes()),
             C::Sepolia => Some(sepolia_nodes()),
@@ -842,48 +830,6 @@ impl From<Genesis> for ChainSpec {
             .filter_map(|(hardfork, opt)| opt.map(|block| (hardfork, ForkCondition::Block(block))))
             .collect::<Vec<_>>();
 
-        // We expect no new networks to be configured with the merge, so we ignore the TTD field
-        // and merge netsplit block from external genesis files. All existing networks that have
-        // merged should have a static ChainSpec already (namely mainnet and sepolia).
-        let paris_block_and_final_difficulty = if let Some(ttd) =
-            genesis.config.terminal_total_difficulty
-        {
-            hardforks.push((
-                EthereumHardfork::Paris.boxed(),
-                ForkCondition::TTD {
-                    // NOTE: this will not work properly if the merge is not activated at
-                    // genesis, and there is no merge netsplit block
-                    activation_block_number: genesis
-                        .config
-                        .merge_netsplit_block
-                        .or_else(|| {
-                            // due to this limitation we can't determine the merge block,
-                            // this is the case for perfnet testing for example
-                            // at the time of this fix, only two networks transitioned: MAINNET +
-                            // SEPOLIA and this parsing from genesis is used for shadowforking, so
-                            // we can reasonably assume that if the TTD and the chainid matches
-                            // those networks we use the activation
-                            // blocks of those networks
-                            match genesis.config.chain_id {
-                                1 if ttd == MAINNET_PARIS_TTD => return Some(MAINNET_PARIS_BLOCK),
-                                11155111 if ttd == SEPOLIA_PARIS_TTD => {
-                                    return Some(SEPOLIA_PARIS_BLOCK)
-                                }
-                                _ => {}
-                            };
-                            None
-                        })
-                        .unwrap_or_default(),
-                    total_difficulty: ttd,
-                    fork_block: genesis.config.merge_netsplit_block,
-                },
-            ));
-
-            genesis.config.merge_netsplit_block.map(|block| (block, ttd))
-        } else {
-            None
-        };
-
         // Time-based hardforks
         let time_hardfork_opts = [
             (EthereumHardfork::Shanghai.boxed(), genesis.config.shanghai_time),
@@ -896,6 +842,7 @@ impl From<Genesis> for ChainSpec {
             (EthereumHardfork::Bpo4.boxed(), genesis.config.bpo4_time),
             (EthereumHardfork::Bpo5.boxed(), genesis.config.bpo5_time),
             (EthereumHardfork::Amsterdam.boxed(), genesis.config.amsterdam_time),
+            (EthereumHardfork::Bogota.boxed(), genesis.config.bogota_time),
         ];
 
         let mut time_hardforks = time_hardfork_opts
@@ -932,11 +879,43 @@ impl From<Genesis> for ChainSpec {
             DepositContract { address, block: 0, topic: MAINNET_DEPOSIT_CONTRACT.topic }
         });
 
-        let hardforks = ChainHardforks::new(ordered_hardforks);
+        let mut hardforks = ChainHardforks::new(ordered_hardforks);
+        // Paris does not contribute any fields to the genesis header.
+        let genesis_header = SealedHeader::new_unhashed(make_genesis_header(&genesis, &hardforks));
+        let paris_block_and_final_difficulty =
+            genesis.config.terminal_total_difficulty.and_then(|ttd| {
+                let fork_block = genesis.config.merge_netsplit_block;
+                let known = Self::from_chain_id(genesis.config.chain_id).filter(|spec| {
+                    spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(ttd)
+                });
+                // Sepolia's netsplit follows the Merge. Respect an explicitly changed netsplit.
+                let transition = known
+                    .as_ref()
+                    .filter(|spec| {
+                        spec.hardforks.fork_block(EthereumHardfork::Paris) == fork_block &&
+                            spec.genesis_hash() == genesis_header.hash()
+                    })
+                    .and_then(|spec| spec.paris_block_and_final_difficulty)
+                    .or_else(|| fork_block.map(|block| (block, ttd)));
+                // Shadow forks can omit the netsplit block but use a known network's merge height.
+                let activation_block_number = transition
+                    .map(|(block, _)| block)
+                    .or_else(|| known.and_then(|spec| spec.paris_block()))
+                    .unwrap_or_default();
+                hardforks.insert(
+                    EthereumHardfork::Paris,
+                    ForkCondition::TTD {
+                        activation_block_number,
+                        total_difficulty: ttd,
+                        fork_block,
+                    },
+                );
+                transition
+            });
 
         Self {
             chain: genesis.config.chain_id.into(),
-            genesis_header: SealedHeader::new_unhashed(make_genesis_header(&genesis, &hardforks)),
+            genesis_header,
             genesis,
             hardforks,
             paris_block_and_final_difficulty,
@@ -1215,6 +1194,19 @@ impl ChainSpecBuilder {
         self
     }
 
+    /// Enable Bogota at genesis.
+    pub fn bogota_activated(mut self) -> Self {
+        self = self.amsterdam_activated();
+        self.hardforks.insert(EthereumHardfork::Bogota, ForkCondition::Timestamp(0));
+        self
+    }
+
+    /// Enable Bogota at the given timestamp.
+    pub fn with_bogota_at(mut self, timestamp: u64) -> Self {
+        self.hardforks.insert(EthereumHardfork::Bogota, ForkCondition::Timestamp(timestamp));
+        self
+    }
+
     /// Build the resulting [`ChainSpec`].
     ///
     /// # Panics
@@ -1257,12 +1249,6 @@ impl From<&Arc<ChainSpec>> for ChainSpecBuilder {
     }
 }
 
-impl<H: BlockHeader> EthExecutorSpec for ChainSpec<H> {
-    fn deposit_contract_address(&self) -> Option<Address> {
-        self.deposit_contract.map(|deposit_contract| deposit_contract.address)
-    }
-}
-
 /// `PoS` deposit contract details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepositContract {
@@ -1296,17 +1282,17 @@ pub fn test_fork_ids(spec: &ChainSpec, cases: &[(Head, ForkId)]) {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use crate::chain_config;
     use alloy_chains::Chain;
-    use alloy_consensus::constants::ETH_TO_WEI;
     use alloy_eips::{eip4844::BLOB_TX_MIN_BLOB_GASPRICE, eip7840::BlobParams};
-    use alloy_evm::block::calc::{base_block_reward, block_reward};
-    use alloy_genesis::{ChainConfig, GenesisAccount};
+    use alloy_genesis::{ChainConfig, EthashConfig, GenesisAccount};
     use alloy_primitives::{b256, hex};
     use alloy_trie::{TrieAccount, EMPTY_ROOT_HASH};
     use core::ops::Deref;
     use reth_ethereum_forks::{ForkCondition, ForkHash, ForkId, Head};
-    use std::{collections::HashMap, str::FromStr};
+    use std::collections::HashMap;
 
     fn test_hardfork_fork_ids(spec: &ChainSpec, cases: &[(EthereumHardfork, ForkId)]) {
         for (hardfork, expected_id) in cases {
@@ -1673,6 +1659,31 @@ Post-merge hard forks (timestamp based):
                         next: sepolia::SEPOLIA_OSAKA_TIMESTAMP,
                     },
                 ),
+                (
+                    EthereumHardfork::Osaka,
+                    ForkId {
+                        hash: ForkHash(hex!("0xe2ae4999")),
+                        next: sepolia::SEPOLIA_BPO1_TIMESTAMP,
+                    },
+                ),
+                (
+                    EthereumHardfork::Bpo1,
+                    ForkId {
+                        hash: ForkHash(hex!("0x56078a1e")),
+                        next: sepolia::SEPOLIA_BPO2_TIMESTAMP,
+                    },
+                ),
+                (
+                    EthereumHardfork::Bpo2,
+                    ForkId {
+                        hash: ForkHash(hex!("0x268956b6")),
+                        next: sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                (
+                    EthereumHardfork::Amsterdam,
+                    ForkId { hash: ForkHash(hex!("0x6c1d9423")), next: 0 },
+                ),
             ],
         );
     }
@@ -1796,6 +1807,60 @@ Post-merge hard forks (timestamp based):
                         hash: ForkHash(hex!("0xe7e0e7ff")),
                         next: hoodi::HOODI_BPO1_TIMESTAMP,
                     },
+                ),
+                // First BPO1 block.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_BPO1_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x3893353e")),
+                        next: hoodi::HOODI_BPO2_TIMESTAMP,
+                    },
+                ),
+                // First BPO2 block.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_BPO2_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x23aa1351")),
+                        next: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // Last block before Amsterdam.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP - 1,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x23aa1351")),
+                        next: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // First Amsterdam block.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 },
+                ),
+                // After Amsterdam.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP + 1,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 },
                 ),
             ],
         )
@@ -1925,6 +1990,60 @@ Post-merge hard forks (timestamp based):
                         next: sepolia::SEPOLIA_BPO1_TIMESTAMP,
                     },
                 ),
+                // First BPO1 block
+                (
+                    Head {
+                        number: 1735377,
+                        timestamp: sepolia::SEPOLIA_BPO1_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x56078a1e")),
+                        next: sepolia::SEPOLIA_BPO2_TIMESTAMP,
+                    },
+                ),
+                // First BPO2 block
+                (
+                    Head {
+                        number: 1735377,
+                        timestamp: sepolia::SEPOLIA_BPO2_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x268956b6")),
+                        next: sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // Last block before Amsterdam
+                (
+                    Head {
+                        number: 1735377,
+                        timestamp: sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP - 1,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x268956b6")),
+                        next: sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // First Amsterdam block
+                (
+                    Head {
+                        number: 1735377,
+                        timestamp: sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x6c1d9423")), next: 0 },
+                ),
+                // After Amsterdam
+                (
+                    Head {
+                        number: 1735377,
+                        timestamp: sepolia::SEPOLIA_AMSTERDAM_TIMESTAMP + 1,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x6c1d9423")), next: 0 },
+                ),
             ],
         );
     }
@@ -1935,7 +2054,7 @@ Post-merge hard forks (timestamp based):
             &DEV,
             &[(
                 Head { number: 0, ..Default::default() },
-                ForkId { hash: ForkHash(hex!("0x0b1a4ef7")), next: 0 },
+                ForkId { hash: ForkHash(hex!("0x62d16ad0")), next: 0 },
             )],
         )
     }
@@ -2327,13 +2446,13 @@ Post-merge hard forks (timestamp based):
         }
 
         let expected_state_root: B256 =
-            hex!("0x078dc6061b1d8eaa8493384b59c9c65ceb917201221d08b80c4de6770b6ec7e7").into();
+            b256!("0x078dc6061b1d8eaa8493384b59c9c65ceb917201221d08b80c4de6770b6ec7e7");
         assert_eq!(chainspec.genesis_header().state_root, expected_state_root);
 
         assert_eq!(chainspec.genesis_header().withdrawals_root, Some(EMPTY_ROOT_HASH));
 
         let expected_hash: B256 =
-            hex!("0x1fc027d65f820d3eef441ebeec139ebe09e471cf98516dce7b5643ccb27f418c").into();
+            b256!("0x1fc027d65f820d3eef441ebeec139ebe09e471cf98516dce7b5643ccb27f418c");
         let hash = chainspec.genesis_hash();
         assert_eq!(hash, expected_hash);
     }
@@ -2398,9 +2517,9 @@ Post-merge hard forks (timestamp based):
 
         let genesis = serde_json::from_str::<Genesis>(hive_json).unwrap();
         let chainspec: ChainSpec = genesis.into();
-        assert_eq!(chainspec.chain, Chain::from_named(NamedChain::Optimism));
+        assert_eq!(chainspec.chain, Chain::optimism_mainnet());
         let expected_state_root: B256 =
-            hex!("0x9a6049ac535e3dc7436c189eaa81c73f35abd7f282ab67c32944ff0301d63360").into();
+            b256!("0x9a6049ac535e3dc7436c189eaa81c73f35abd7f282ab67c32944ff0301d63360");
         assert_eq!(chainspec.genesis_header().state_root, expected_state_root);
         let hard_forks = vec![
             EthereumHardfork::Byzantium,
@@ -2414,7 +2533,7 @@ Post-merge hard forks (timestamp based):
         }
 
         let expected_hash: B256 =
-            hex!("0x5ae31c6522bd5856129f66be3d582b842e4e9faaa87f21cce547128339a9db3c").into();
+            b256!("0x5ae31c6522bd5856129f66be3d582b842e4e9faaa87f21cce547128339a9db3c");
         let hash = chainspec.genesis_header().hash_slow();
         assert_eq!(hash, expected_hash);
     }
@@ -2556,11 +2675,9 @@ Post-merge hard forks (timestamp based):
     fn test_parse_genesis_json() {
         let s = r#"{"config":{"ethash":{},"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0},"nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x4c4b40","difficulty":"0x1","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{"658bdf435d810c91414ec09147daa6db62406379":{"balance":"0x487a9a304539440000"},"aa00000000000000000000000000000000000000":{"code":"0x6042","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000000","0x0100000000000000000000000000000000000000000000000000000000000000":"0x0100000000000000000000000000000000000000000000000000000000000000","0x0200000000000000000000000000000000000000000000000000000000000000":"0x0200000000000000000000000000000000000000000000000000000000000000","0x0300000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000303"},"balance":"0x1","nonce":"0x1"},"bb00000000000000000000000000000000000000":{"code":"0x600154600354","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000000","0x0100000000000000000000000000000000000000000000000000000000000000":"0x0100000000000000000000000000000000000000000000000000000000000000","0x0200000000000000000000000000000000000000000000000000000000000000":"0x0200000000000000000000000000000000000000000000000000000000000000","0x0300000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000303"},"balance":"0x2","nonce":"0x1"}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000","baseFeePerGas":"0x1337"}"#;
         let genesis: Genesis = serde_json::from_str(s).unwrap();
-        let acc = genesis
-            .alloc
-            .get(&"0xaa00000000000000000000000000000000000000".parse::<Address>().unwrap())
-            .unwrap();
-        assert_eq!(acc.balance, U256::from(1));
+        let acc =
+            genesis.alloc.get(&address!("0xaa00000000000000000000000000000000000000")).unwrap();
+        assert_eq!(acc.balance, U256::ONE);
         assert_eq!(genesis.base_fee_per_gas, Some(0x1337));
     }
 
@@ -2568,11 +2685,9 @@ Post-merge hard forks (timestamp based):
     fn test_parse_cancun_genesis_json() {
         let s = r#"{"config":{"ethash":{},"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,"cancunTime":4661},"nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x4c4b40","difficulty":"0x1","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{"658bdf435d810c91414ec09147daa6db62406379":{"balance":"0x487a9a304539440000"},"aa00000000000000000000000000000000000000":{"code":"0x6042","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000000","0x0100000000000000000000000000000000000000000000000000000000000000":"0x0100000000000000000000000000000000000000000000000000000000000000","0x0200000000000000000000000000000000000000000000000000000000000000":"0x0200000000000000000000000000000000000000000000000000000000000000","0x0300000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000303"},"balance":"0x1","nonce":"0x1"},"bb00000000000000000000000000000000000000":{"code":"0x600154600354","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000000","0x0100000000000000000000000000000000000000000000000000000000000000":"0x0100000000000000000000000000000000000000000000000000000000000000","0x0200000000000000000000000000000000000000000000000000000000000000":"0x0200000000000000000000000000000000000000000000000000000000000000","0x0300000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000303"},"balance":"0x2","nonce":"0x1"}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000","baseFeePerGas":"0x3b9aca00"}"#;
         let genesis: Genesis = serde_json::from_str(s).unwrap();
-        let acc = genesis
-            .alloc
-            .get(&"0xaa00000000000000000000000000000000000000".parse::<Address>().unwrap())
-            .unwrap();
-        assert_eq!(acc.balance, U256::from(1));
+        let acc =
+            genesis.alloc.get(&address!("0xaa00000000000000000000000000000000000000")).unwrap();
+        assert_eq!(acc.balance, U256::ONE);
         // assert that the cancun time was picked up
         assert_eq!(genesis.config.cancun_time, Some(4661));
     }
@@ -2583,11 +2698,9 @@ Post-merge hard forks (timestamp based):
         let genesis: Genesis = serde_json::from_str(s).unwrap();
 
         // assert that the alloc was picked up
-        let acc = genesis
-            .alloc
-            .get(&"0xaa00000000000000000000000000000000000000".parse::<Address>().unwrap())
-            .unwrap();
-        assert_eq!(acc.balance, U256::from(1));
+        let acc =
+            genesis.alloc.get(&address!("0xaa00000000000000000000000000000000000000")).unwrap();
+        assert_eq!(acc.balance, U256::ONE);
         // assert that the cancun time was picked up
         assert_eq!(genesis.config.cancun_time, Some(4661));
         // assert that the prague time was picked up
@@ -2600,11 +2713,9 @@ Post-merge hard forks (timestamp based):
         let genesis: Genesis = serde_json::from_str(s).unwrap();
 
         // assert that the alloc was picked up
-        let acc = genesis
-            .alloc
-            .get(&"0xaa00000000000000000000000000000000000000".parse::<Address>().unwrap())
-            .unwrap();
-        assert_eq!(acc.balance, U256::from(1));
+        let acc =
+            genesis.alloc.get(&address!("0xaa00000000000000000000000000000000000000")).unwrap();
+        assert_eq!(acc.balance, U256::ONE);
         // assert that the cancun time was picked up
         assert_eq!(genesis.config.cancun_time, Some(4661));
     }
@@ -2633,8 +2744,7 @@ Post-merge hard forks (timestamp based):
 
         // set the state root to the same as in the hive test the hash was pulled from
         header.state_root =
-            B256::from_str("0x62e2595e017f0ca23e08d17221010721a71c3ae932f4ea3cb12117786bb392d4")
-                .unwrap();
+            b256!("0x62e2595e017f0ca23e08d17221010721a71c3ae932f4ea3cb12117786bb392d4");
 
         // shanghai is activated so we should have a withdrawals root
         assert_eq!(header.withdrawals_root, Some(EMPTY_WITHDRAWALS));
@@ -2654,6 +2764,28 @@ Post-merge hard forks (timestamp based):
         // check that the forkhash is correct
         let expected_forkhash = ForkHash(hex!("0x8062457a"));
         assert_eq!(ForkHash::from(genesis_hash), expected_forkhash);
+    }
+
+    #[test]
+    fn test_amsterdam_genesis_slot_number() {
+        // a genesis-provided slot number is used as-is
+        let genesis =
+            Genesis { gas_limit: 0x2fefd8u64, ..Default::default() }.with_slot_number(Some(999));
+        let chainspec = ChainSpecBuilder::default()
+            .chain(Chain::from_id(1337))
+            .genesis(genesis)
+            .amsterdam_activated()
+            .build();
+        assert_eq!(chainspec.genesis_header().slot_number, Some(999));
+
+        // an omitted slot number defaults to 0
+        let genesis = Genesis { gas_limit: 0x2fefd8u64, ..Default::default() };
+        let chainspec = ChainSpecBuilder::default()
+            .chain(Chain::from_id(1337))
+            .genesis(genesis)
+            .amsterdam_activated()
+            .build();
+        assert_eq!(chainspec.genesis_header().slot_number, Some(0));
     }
 
     #[test]
@@ -2696,7 +2828,7 @@ Post-merge hard forks (timestamp based):
         };
 
         // seed accounts after genesis struct created
-        let address = hex!("0x6Be02d1d3665660d22FF9624b7BE0551ee1Ac91b").into();
+        let address = address!("0x6Be02d1d3665660d22FF9624b7BE0551ee1Ac91b");
         let account = GenesisAccount::default().with_balance(U256::from(33));
         let genesis = genesis.extend_accounts(HashMap::from([(address, account)]));
 
@@ -2749,8 +2881,8 @@ Post-merge hard forks (timestamp based):
 
     #[test]
     fn latest_hoodi_mainnet_fork_id() {
-        // BPO2
-        assert_eq!(ForkId { hash: ForkHash(hex!("0x23aa1351")), next: 0 }, HOODI.latest_fork_id())
+        // Amsterdam.
+        assert_eq!(ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 }, HOODI.latest_fork_id())
     }
 
     #[test]
@@ -2761,8 +2893,8 @@ Post-merge hard forks (timestamp based):
 
     #[test]
     fn latest_sepolia_mainnet_fork_id() {
-        // BPO2
-        assert_eq!(ForkId { hash: ForkHash(hex!("0x268956b6")), next: 0 }, SEPOLIA.latest_fork_id())
+        // Amsterdam
+        assert_eq!(ForkId { hash: ForkHash(hex!("0x6c1d9423")), next: 0 }, SEPOLIA.latest_fork_id())
     }
 
     #[test]
@@ -2825,42 +2957,6 @@ Post-merge hard forks (timestamp based):
     }
 
     #[test]
-    fn test_calc_base_block_reward() {
-        // ((block number, td), reward)
-        let cases = [
-            // Pre-byzantium
-            ((0, U256::ZERO), Some(ETH_TO_WEI * 5)),
-            // Byzantium
-            ((4370000, U256::ZERO), Some(ETH_TO_WEI * 3)),
-            // Petersburg
-            ((7280000, U256::ZERO), Some(ETH_TO_WEI * 2)),
-            // Merge
-            ((15537394, U256::from(58_750_000_000_000_000_000_000_u128)), None),
-        ];
-
-        for ((block_number, _td), expected_reward) in cases {
-            assert_eq!(base_block_reward(&*MAINNET, block_number), expected_reward);
-        }
-    }
-
-    #[test]
-    fn test_calc_full_block_reward() {
-        let base_reward = ETH_TO_WEI;
-        let one_thirty_twoth_reward = base_reward >> 5;
-
-        // (num_ommers, reward)
-        let cases = [
-            (0, base_reward),
-            (1, base_reward + one_thirty_twoth_reward),
-            (2, base_reward + one_thirty_twoth_reward * 2),
-        ];
-
-        for (num_ommers, expected_reward) in cases {
-            assert_eq!(block_reward(base_reward, num_ommers), expected_reward);
-        }
-    }
-
-    #[test]
     fn blob_params_from_genesis() {
         let s = r#"{
             "blobSchedule": {
@@ -2894,6 +2990,15 @@ Post-merge hard forks (timestamp based):
                 min_blob_fee: BLOB_TX_MIN_BLOB_GASPRICE,
                 max_blobs_per_tx: 6,
                 blob_base_cost: 0,
+            },
+            // Without an osaka entry, Osaka keeps the chain's Prague blob counts.
+            osaka: BlobParams {
+                target_blob_count: 3,
+                max_blob_count: 6,
+                update_fraction: 3338477,
+                min_blob_fee: BLOB_TX_MIN_BLOB_GASPRICE,
+                max_blobs_per_tx: 6,
+                blob_base_cost: 8192,
             },
             ..Default::default()
         };
@@ -2961,9 +3066,65 @@ Post-merge hard forks (timestamp based):
             activation,
             ForkCondition::TTD {
                 activation_block_number: MAINNET_PARIS_BLOCK,
-                total_difficulty: MAINNET_PARIS_TTD,
+                total_difficulty: mainnet::MAINNET_PARIS_TTD,
                 fork_block: None,
             }
         )
+    }
+
+    #[test]
+    fn custom_genesis_keeps_its_paris_transition() {
+        let mut genesis = SEPOLIA.genesis().clone();
+        genesis.config = chain_config(&*SEPOLIA);
+        let fork_block = genesis.config.merge_netsplit_block.unwrap();
+        let ttd = genesis.config.terminal_total_difficulty.unwrap();
+        let mut private_genesis = genesis.clone();
+        private_genesis.extra_data = Default::default();
+        assert_eq!(
+            ChainSpec::from(private_genesis).paris_block_and_final_difficulty,
+            Some((fork_block, ttd))
+        );
+
+        genesis.config.merge_netsplit_block = Some(42);
+        let spec = ChainSpec::from(genesis);
+        assert_eq!(spec.paris_block_and_final_difficulty, Some((42, ttd)));
+        assert_eq!(
+            spec.ethereum_fork_activation(EthereumHardfork::Paris),
+            ForkCondition::TTD {
+                activation_block_number: 42,
+                total_difficulty: ttd,
+                fork_block: Some(42),
+            }
+        );
+    }
+
+    #[test]
+    fn exported_presets_restore_paris_transition() {
+        for preset in [&*MAINNET, &*SEPOLIA, &*HOLESKY, &*HOODI, &*DEV] {
+            let mut genesis = preset.genesis().clone();
+            let config = serde_json::to_vec(&chain_config(preset.as_ref())).unwrap();
+            genesis.config = serde_json::from_slice(&config).unwrap();
+            assert_eq!(
+                ChainSpec::from(genesis).paris_block_and_final_difficulty,
+                preset.paris_block_and_final_difficulty,
+                "{}",
+                preset.chain,
+            );
+        }
+    }
+
+    #[test]
+    fn sepolia_genesis_restores_paris_with_ethash() {
+        let mut genesis = SEPOLIA.genesis().clone();
+        genesis.config = chain_config(&*SEPOLIA);
+        genesis.config.ethash = Some(EthashConfig {});
+        genesis.config.dao_fork_block = None;
+        let spec = ChainSpec::from(genesis);
+
+        assert_eq!(spec.paris_block_and_final_difficulty, SEPOLIA.paris_block_and_final_difficulty);
+        assert_eq!(
+            spec.ethereum_fork_activation(EthereumHardfork::Paris),
+            SEPOLIA.ethereum_fork_activation(EthereumHardfork::Paris)
+        );
     }
 }

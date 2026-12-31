@@ -10,7 +10,10 @@
 
 use alloy_primitives::B256;
 use ripemd::Ripemd160;
-use secp256k1::{ecdsa::RecoveryId, Message, Secp256k1, SecretKey};
+use secp256k1::{
+    ecdsa::{RecoverableSignature, RecoveryId},
+    Message, SecretKey,
+};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,8 +156,10 @@ pub fn wif_to_secret_key(wif: &str) -> Result<SecretKey, AntelopeError> {
         34 if payload[33] == 0x01 => &payload[1..33],
         _ => return Err(AntelopeError::InvalidWif("unexpected length")),
     };
-    SecretKey::from_slice(priv_bytes)
-        .map_err(|_| AntelopeError::InvalidWif("invalid secp256k1 key"))
+    SecretKey::from_secret_bytes(
+        priv_bytes.try_into().map_err(|_| AntelopeError::InvalidWif("unexpected length"))?,
+    )
+    .map_err(|_| AntelopeError::InvalidWif("invalid secp256k1 key"))
 }
 
 // --- K1 signature encoding ------------------------------------------------
@@ -188,7 +193,6 @@ pub fn sig_k1_encode(rec_id: i32, rs: &[u8; 64]) -> String {
 /// the resulting signature has minimally encoded positive `r` and `s` scalars (fc
 /// canonicality), giving a stable canonical signature within 100 tries.
 pub fn sign_k1_canonical(sk: &SecretKey, digest: &[u8; 32]) -> Result<String, AntelopeError> {
-    let secp = Secp256k1::signing_only();
     let msg = Message::from_digest(*digest);
     let n_order_minus_1_over_2: [u8; 32] = [
         0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -200,7 +204,7 @@ pub fn sign_k1_canonical(sk: &SecretKey, digest: &[u8; 32]) -> Result<String, An
     let mut noncedata = [0u8; 32];
     for attempt in 0u32..100 {
         noncedata[..4].copy_from_slice(&attempt.to_le_bytes());
-        let sig = secp.sign_ecdsa_recoverable_with_noncedata(&msg, sk, &noncedata);
+        let sig = RecoverableSignature::sign_ecdsa_recoverable_with_noncedata(msg, sk, &noncedata);
         let (rec_id, compact) = sig.serialize_compact();
         // secp256k1 normalizes to low-S automatically. fc additionally requires minimally
         // encoded positive integers for both scalars.
@@ -421,12 +425,12 @@ mod tests {
         let expected = [7u8; 32];
         let wif = wif_for_secret(expected);
         let sk = wif_to_secret_key(&wif).expect("should decode");
-        assert_eq!(sk.secret_bytes(), expected);
+        assert_eq!(sk.to_secret_bytes(), expected);
     }
 
     #[test]
     fn sig_k1_format() {
-        let sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let sk = SecretKey::from_secret_bytes([7u8; 32]).unwrap();
         let sig = sign_k1_canonical(&sk, &[0u8; 32]).unwrap();
         assert!(sig.starts_with("SIG_K1_"));
         assert!(sig.len() > 90);

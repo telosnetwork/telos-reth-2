@@ -4,115 +4,230 @@ use crate::download::{
 };
 use reth_chainspec::{EthereumHardfork, EthereumHardforks};
 use reth_config::config::{BlocksPerFileConfig, Config, PruneConfig, StaticFilesConfig};
-use reth_db::tables;
+use reth_db::{mdbx, models::StorageSettings, tables, DatabaseError};
 use reth_db_api::transaction::{DbTx, DbTxMut};
 use reth_node_core::args::DefaultPruningValues;
-use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
+use reth_prune_types::{
+    PruneCheckpoint, PruneMode, PruneSegment, MINIMUM_DISTANCE, MINIMUM_UNWIND_SAFE_DISTANCE,
+};
 use reth_stages_types::StageCheckpoint;
+use reth_storage_api::metadata::keys;
 use std::{collections::BTreeMap, path::Path};
 use tracing::info;
-
-/// Minimum blocks to keep for receipts, matching `--minimal` prune settings.
-const MINIMUM_RECEIPTS_DISTANCE: u64 = 64;
-
-/// Minimum blocks to keep for history/bodies, matching `--minimal` prune settings
-/// (`MINIMUM_UNWIND_SAFE_DISTANCE`).
-const MINIMUM_HISTORY_DISTANCE: u64 = 10064;
 
 /// Writes a [`Config`] as TOML to `<data_dir>/reth.toml`.
 ///
 /// If the file already exists, it is not overwritten. Returns `true` if the file was written.
 pub fn write_config(config: &Config, data_dir: &Path) -> eyre::Result<bool> {
-    let config_path = data_dir.join("reth.toml");
+    write_config_to_path(config, &data_dir.join("reth.toml"))
+}
 
-    if config_path.exists() {
+/// Writes the generated config only if the selected node config does not exist.
+pub(super) fn write_config_to_path(config: &Config, config_path: &Path) -> eyre::Result<bool> {
+    if config_path.try_exists()? {
         info!(target: "reth::cli",
             path = ?config_path,
-            "reth.toml already exists, skipping config generation"
+            "Config file already exists, skipping config generation"
         );
         return Ok(false);
     }
 
     let toml_str = toml::to_string_pretty(config)?;
-    reth_fs_util::write(&config_path, toml_str)?;
+    if let Some(parent) = config_path.parent() {
+        reth_fs_util::create_dir_all(parent)?;
+    }
+    reth_fs_util::write(config_path, toml_str)?;
 
     info!(target: "reth::cli",
         path = ?config_path,
-        "Generated reth.toml based on downloaded components"
+        "Generated config based on downloaded components"
     );
 
     Ok(true)
 }
 
-/// Writes prune checkpoints to the provided write transaction.
-pub(crate) fn write_prune_checkpoints_tx<Tx>(
+/// Writes prune checkpoints for the restored data with the configured retention modes.
+pub(super) fn write_prune_checkpoints_tx<Tx>(
     tx: &Tx,
     config: &Config,
-    snapshot_block: u64,
+    selections: &BTreeMap<SnapshotComponentType, ComponentSelection>,
+    manifest: &SnapshotManifest,
+    is_v2: bool,
+    bodies_boundary: Option<u64>,
+    source_bodies: Option<PruneCheckpoint>,
 ) -> eyre::Result<()>
 where
     Tx: DbTx + DbTxMut,
 {
     let segments = &config.prune.segments;
 
-    // Collect (segment, mode) pairs for all configured prune segments
-    let checkpoints: Vec<(PruneSegment, PruneMode)> = [
+    let tip_indices = tx.get::<tables::BlockBodyIndices>(manifest.block)?;
+    for (segment, mode) in [
         (PruneSegment::SenderRecovery, segments.sender_recovery),
         (PruneSegment::TransactionLookup, segments.transaction_lookup),
         (PruneSegment::Receipts, segments.receipts),
         (PruneSegment::AccountHistory, segments.account_history),
         (PruneSegment::StorageHistory, segments.storage_history),
         (PruneSegment::Bodies, segments.bodies_history),
-    ]
-    .into_iter()
-    .filter_map(|(segment, mode)| mode.map(|m| (segment, m)))
-    .collect();
-
-    if checkpoints.is_empty() {
-        return Ok(());
-    }
-
-    // Look up the last tx number for the snapshot block from BlockBodyIndices
-    let tx_number =
-        tx.get::<tables::BlockBodyIndices>(snapshot_block)?.map(|indices| indices.last_tx_num());
-
-    for (segment, prune_mode) in &checkpoints {
-        let checkpoint = PruneCheckpoint {
-            block_number: Some(snapshot_block),
-            tx_number,
-            prune_mode: *prune_mode,
+    ] {
+        let restored_checkpoint = |block_number: Option<u64>, tx_number| {
+            // Unlimited retention still records the earliest available history.
+            let prune_mode = mode.unwrap_or_else(|| {
+                PruneMode::Before(block_number.map_or(0, |block| block.saturating_add(1)))
+            });
+            PruneCheckpoint { block_number, tx_number, prune_mode }
         };
-
-        tx.put::<tables::PruneCheckpoints>(*segment, checkpoint)?;
+        let checkpoint = match segment {
+            // V1 bundles the changesets and indices in MDBX. Their original checkpoints
+            // also identify interrupted pruning when the node resumes.
+            PruneSegment::AccountHistory |
+            PruneSegment::StorageHistory |
+            PruneSegment::TransactionLookup
+                if !is_v2 =>
+            {
+                continue
+            }
+            PruneSegment::AccountHistory | PruneSegment::StorageHistory => {
+                let component = if segment == PruneSegment::AccountHistory {
+                    SnapshotComponentType::AccountChangesets
+                } else {
+                    SnapshotComponentType::StorageChangesets
+                };
+                let target = if manifest.component(component).is_some() &&
+                    manifest.chunks_for_distance(component, Some(1)) == 0
+                {
+                    // A lagging component has no archive covering the snapshot tip.
+                    Some(manifest.block)
+                } else {
+                    match selections.get(&component) {
+                        Some(ComponentSelection::All) => None,
+                        Some(ComponentSelection::Distance(distance)) => {
+                            manifest.block.checked_sub(*distance)
+                        }
+                        Some(ComponentSelection::Since(block)) => {
+                            block.checked_sub(1).map(|n| n.min(manifest.block))
+                        }
+                        Some(ComponentSelection::None) | None => Some(manifest.block),
+                    }
+                };
+                let source = tx.get::<tables::PruneCheckpoints>(segment)?;
+                let (block_number, tx_number) = match (target, source) {
+                    (Some(target), source) => {
+                        (Some(target).max(source.and_then(|cp| cp.block_number)), None)
+                    }
+                    (None, Some(source)) => (source.block_number, source.tx_number),
+                    (None, None) => continue,
+                };
+                restored_checkpoint(block_number, tx_number)
+            }
+            PruneSegment::Bodies => {
+                let source_block = source_bodies.and_then(|checkpoint| checkpoint.block_number);
+                let block_number = bodies_boundary.max(source_block);
+                if block_number.is_none() && mode.is_none() && source_bodies.is_none() {
+                    continue
+                }
+                let mut tx_number = source_bodies.and_then(|checkpoint| checkpoint.tx_number);
+                if let Some(block) = bodies_boundary &&
+                    Some(block) > source_block
+                {
+                    let indices = if block == manifest.block {
+                        tip_indices
+                    } else {
+                        tx.get::<tables::BlockBodyIndices>(block)?
+                    };
+                    tx_number =
+                        tx_number.max(indices.and_then(|body| body.next_tx_num().checked_sub(1)));
+                }
+                restored_checkpoint(block_number, tx_number)
+            }
+            _ => {
+                let Some(prune_mode) = mode else { continue };
+                PruneCheckpoint {
+                    block_number: Some(manifest.block),
+                    tx_number: tip_indices.map(|body| body.last_tx_num()),
+                    prune_mode,
+                }
+            }
+        };
+        tx.put::<tables::PruneCheckpoints>(segment, checkpoint)?;
 
         info!(target: "reth::cli",
             segment = %segment,
-            block = snapshot_block,
-            tx = ?tx_number,
-            mode = ?prune_mode,
+            block = ?checkpoint.block_number,
+            tx = ?checkpoint.tx_number,
+            mode = ?checkpoint.prune_mode,
             "Set prune checkpoint"
         );
     }
 
+    tx.put::<tables::Metadata>(keys::VERIFIED_SNAPSHOT_BODIES.to_owned(), Vec::new())?;
     Ok(())
 }
 
-/// Stage IDs for index stages whose output is stored in RocksDB and is never
-/// distributed in snapshots.
+/// Reads the snapshot layout before updating the checkpoints that depend on it.
+pub(super) fn snapshot_uses_v2(
+    tx: &impl DbTx,
+    selections: &BTreeMap<SnapshotComponentType, ComponentSelection>,
+) -> eyre::Result<bool> {
+    let bytes = match tx.get::<tables::Metadata>(keys::STORAGE_SETTINGS.to_owned()) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(false),
+        // Snapshots predating storage settings can also lack the metadata table itself.
+        Err(DatabaseError::Open(err)) if err == mdbx::Error::NotFound.into() => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if let Ok(settings) = serde_json::from_slice::<StorageSettings>(&bytes) {
+        return Ok(settings.is_v2())
+    }
+
+    // The node defaults to v1 for unrecognized settings. Some old releases explicitly placed
+    // tables on backends the v1 reader cannot use.
+    if let Ok(flags) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+    {
+        for (name, value) in flags {
+            if value.as_bool() != Some(true) {
+                continue
+            }
+            let incompatible = match name.as_str() {
+                "transaction_senders_in_static_files" => matches!(
+                    selections.get(&SnapshotComponentType::TransactionSenders),
+                    Some(selection) if *selection != ComponentSelection::None
+                ),
+                "storages_history_in_rocksdb" |
+                "transaction_hash_numbers_in_rocksdb" |
+                "account_history_in_rocksdb" |
+                "account_changesets_in_static_files" |
+                "storage_changesets_in_static_files" |
+                "use_hashed_state" => true,
+                _ => false,
+            };
+            eyre::ensure!(
+                !incompatible,
+                "Unsupported legacy snapshot setting for this download: {name}=true"
+            );
+        }
+    }
+    Ok(false)
+}
+
+/// Stages backed by the optional RocksDB index component in a v2 snapshot.
 const INDEX_STAGE_IDS: [&str; 3] =
     ["TransactionLookup", "IndexAccountHistory", "IndexStorageHistory"];
 
-/// Prune segments that correspond to the index stages.
-const INDEX_PRUNE_SEGMENTS: [PruneSegment; 3] =
-    [PruneSegment::TransactionLookup, PruneSegment::AccountHistory, PruneSegment::StorageHistory];
+/// Prune segments whose checkpoints only describe the rocksdb indices.
+///
+/// `AccountHistory` and `StorageHistory` checkpoints are kept: they also record where the
+/// downloaded changesets start, which history lookups need to fall back to plain state for
+/// accounts and slots unchanged since before that block.
+const INDEX_PRUNE_SEGMENTS: [PruneSegment; 1] = [PruneSegment::TransactionLookup];
 
 /// Resets stage and prune checkpoints for stages whose output is not included
 /// in the snapshot inside an existing write transaction.
 ///
 /// A snapshot's mdbx comes from a fully synced node, so it has stage checkpoints
 /// at the tip for `TransactionLookup`, `IndexAccountHistory`, and
-/// `IndexStorageHistory`. Since we don't distribute the rocksdb indices those
-/// stages produced, we must reset their checkpoints to block 0. Otherwise the
+/// `IndexStorageHistory`. When the download omits the RocksDB indices those
+/// stages produced, we reset their checkpoints to block 0. Otherwise the
 /// pipeline would see "already done" and skip rebuilding entirely.
 ///
 /// We intentionally do not reset `SenderRecovery`: sender static files are
@@ -131,8 +246,8 @@ where
         info!(target: "reth::cli", stage = stage_id, "Reset stage checkpoint to block 0");
     }
 
-    // Clear corresponding prune checkpoints so the pruner doesn't inherit
-    // state from the source node
+    // Clear the transaction lookup prune checkpoint so the pruner doesn't inherit
+    // state from the source node.
     for segment in INDEX_PRUNE_SEGMENTS {
         tx.delete::<tables::PruneCheckpoints>(segment, None)?;
     }
@@ -167,7 +282,7 @@ pub(crate) fn config_for_selections(
     let blocks_per_file = |ty: SnapshotComponentType| -> Option<u64> {
         match manifest.component(ty)? {
             ComponentManifest::Chunked(c) => Some(c.blocks_per_file),
-            ComponentManifest::Single(_) => None,
+            ComponentManifest::Single(_) | ComponentManifest::Files(_) => None,
         }
     };
     let static_files = StaticFilesConfig {
@@ -181,8 +296,19 @@ pub(crate) fn config_for_selections(
         },
     };
 
-    if is_archive || matches!(preset, Some(SelectionPreset::Archive)) {
+    if matches!(preset, Some(SelectionPreset::Archive)) {
         return Config { static_files, ..Default::default() };
+    }
+
+    if matches!(preset, Some(SelectionPreset::Minimal)) {
+        return Config {
+            prune: PruneConfig {
+                segments: DefaultPruningValues::get_global().minimal_prune_modes.clone(),
+                ..Default::default()
+            },
+            static_files,
+            ..Default::default()
+        };
     }
 
     if matches!(preset, Some(SelectionPreset::Full)) {
@@ -205,6 +331,10 @@ pub(crate) fn config_for_selections(
         };
     }
 
+    if is_archive {
+        return Config { static_files, ..Default::default() };
+    }
+
     let mut config = Config::default();
     let mut prune = PruneConfig::default();
 
@@ -213,19 +343,21 @@ pub(crate) fn config_for_selections(
     }
     prune.segments.transaction_lookup = Some(PruneMode::Full);
 
-    if let Some(mode) = selection_to_prune_mode(tx_sel, Some(MINIMUM_HISTORY_DISTANCE)) {
+    if let Some(mode) = selection_to_prune_mode(tx_sel, Some(MINIMUM_UNWIND_SAFE_DISTANCE)) {
         prune.segments.bodies_history = Some(mode);
     }
 
-    if let Some(mode) = selection_to_prune_mode(receipt_sel, Some(MINIMUM_RECEIPTS_DISTANCE)) {
+    if let Some(mode) = selection_to_prune_mode(receipt_sel, Some(MINIMUM_DISTANCE)) {
         prune.segments.receipts = Some(mode);
     }
 
-    if let Some(mode) = selection_to_prune_mode(account_cs_sel, Some(MINIMUM_HISTORY_DISTANCE)) {
+    if let Some(mode) = selection_to_prune_mode(account_cs_sel, Some(MINIMUM_UNWIND_SAFE_DISTANCE))
+    {
         prune.segments.account_history = Some(mode);
     }
 
-    if let Some(mode) = selection_to_prune_mode(storage_cs_sel, Some(MINIMUM_HISTORY_DISTANCE)) {
+    if let Some(mode) = selection_to_prune_mode(storage_cs_sel, Some(MINIMUM_UNWIND_SAFE_DISTANCE))
+    {
         prune.segments.storage_history = Some(mode);
     }
 
@@ -239,7 +371,7 @@ pub(crate) fn config_for_selections(
 /// `min_distance` enforces the minimum blocks required for this segment.
 /// When set, `None` and distances below the minimum are clamped to it
 /// instead of producing `PruneMode::Full` which reth would reject.
-fn selection_to_prune_mode(
+pub(super) fn selection_to_prune_mode(
     sel: ComponentSelection,
     min_distance: Option<u64>,
 ) -> Option<PruneMode> {
@@ -282,45 +414,22 @@ fn format_mode(mode: &PruneMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reth_db::Database;
-
-    /// Empty manifest for tests that only care about prune config.
-    fn empty_manifest() -> SnapshotManifest {
-        SnapshotManifest {
-            block: 0,
-            chain_id: 1,
-            storage_version: 2,
-            timestamp: 0,
-            base_url: None,
-            reth_version: None,
-            components: BTreeMap::new(),
-        }
-    }
+    use crate::download::tests::{
+        empty_manifest, history_checkpoints, set_history_checkpoints, set_layout,
+    };
+    use reth_db::{models::StoredBlockBodyIndices, test_utils::create_test_rw_db, Database};
+    use reth_prune_types::UnwindTargetPrunedError;
 
     #[test]
-    fn write_prune_checkpoints_sets_all_segments() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = reth_db::init_db(dir.path(), reth_db::mdbx::DatabaseArguments::default()).unwrap();
-
-        let mut selections = BTreeMap::new();
-        selections.insert(SnapshotComponentType::State, ComponentSelection::All);
-        selections.insert(SnapshotComponentType::Headers, ComponentSelection::All);
-        let config = config_for_selections(
-            &selections,
-            &empty_manifest(),
-            None,
-            None::<&reth_chainspec::ChainSpec>,
-        );
-        let snapshot_block = 21_000_000;
-
-        {
-            let tx = db.tx_mut().unwrap();
-            write_prune_checkpoints_tx(&tx, &config, snapshot_block).unwrap();
-            tx.commit().unwrap();
-        }
-
-        // Verify all expected segments have checkpoints
-        let tx = db.tx().unwrap();
+    fn write_prune_checkpoints_sets_all_segments() -> eyre::Result<()> {
+        let db = create_test_rw_db();
+        let tx = db.tx_mut()?;
+        let tip = 21_000_000;
+        let manifest = SnapshotManifest { block: tip, ..empty_manifest() };
+        let selections = BTreeMap::new();
+        let config =
+            config_for_selections(&selections, &manifest, None, None::<&reth_chainspec::ChainSpec>);
+        write_prune_checkpoints_tx(&tx, &config, &selections, &manifest, true, Some(tip), None)?;
         for segment in [
             PruneSegment::SenderRecovery,
             PruneSegment::TransactionLookup,
@@ -330,45 +439,12 @@ mod tests {
             PruneSegment::Bodies,
         ] {
             let checkpoint = tx
-                .get::<tables::PruneCheckpoints>(segment)
-                .unwrap()
-                .unwrap_or_else(|| panic!("expected checkpoint for {segment}"));
-            assert_eq!(checkpoint.block_number, Some(snapshot_block));
-            // No BlockBodyIndices in empty DB, so tx_number should be None
-            assert_eq!(checkpoint.tx_number, None);
+                .get::<tables::PruneCheckpoints>(segment)?
+                .unwrap_or_else(|| panic!("missing checkpoint for {segment}"));
+            assert_eq!(checkpoint.block_number, Some(manifest.block), "{segment}");
+            assert_eq!(checkpoint.tx_number, None, "{segment}");
         }
-    }
-
-    #[test]
-    fn write_prune_checkpoints_archive_no_checkpoints() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = reth_db::init_db(dir.path(), reth_db::mdbx::DatabaseArguments::default()).unwrap();
-
-        // Archive node — no pruning configured, so no checkpoints written
-        let mut selections = BTreeMap::new();
-        for ty in SnapshotComponentType::ALL {
-            selections.insert(ty, ComponentSelection::All);
-        }
-        let config = config_for_selections(
-            &selections,
-            &empty_manifest(),
-            None,
-            None::<&reth_chainspec::ChainSpec>,
-        );
-
-        {
-            let tx = db.tx_mut().unwrap();
-            write_prune_checkpoints_tx(&tx, &config, 21_000_000).unwrap();
-            tx.commit().unwrap();
-        }
-
-        let tx = db.tx().unwrap();
-        for segment in [PruneSegment::SenderRecovery, PruneSegment::TransactionLookup] {
-            assert!(
-                tx.get::<tables::PruneCheckpoints>(segment).unwrap().is_none(),
-                "expected no checkpoint for {segment} on archive node"
-            );
-        }
+        Ok(())
     }
 
     #[test]
@@ -408,19 +484,16 @@ mod tests {
         // All segments clamped to their minimum distances
         assert_eq!(
             config.prune.segments.bodies_history,
-            Some(PruneMode::Distance(MINIMUM_HISTORY_DISTANCE))
+            Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE))
         );
-        assert_eq!(
-            config.prune.segments.receipts,
-            Some(PruneMode::Distance(MINIMUM_RECEIPTS_DISTANCE))
-        );
+        assert_eq!(config.prune.segments.receipts, Some(PruneMode::Distance(MINIMUM_DISTANCE)));
         assert_eq!(
             config.prune.segments.account_history,
-            Some(PruneMode::Distance(MINIMUM_HISTORY_DISTANCE))
+            Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE))
         );
         assert_eq!(
             config.prune.segments.storage_history,
-            Some(PruneMode::Distance(MINIMUM_HISTORY_DISTANCE))
+            Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE))
         );
     }
 
@@ -447,10 +520,7 @@ mod tests {
         assert_eq!(config.prune.segments.sender_recovery, Some(PruneMode::Full));
         // Bodies follows tx selection
         assert_eq!(config.prune.segments.bodies_history, Some(PruneMode::Distance(10_064)));
-        assert_eq!(
-            config.prune.segments.receipts,
-            Some(PruneMode::Distance(MINIMUM_RECEIPTS_DISTANCE))
-        );
+        assert_eq!(config.prune.segments.receipts, Some(PruneMode::Distance(MINIMUM_DISTANCE)));
         assert_eq!(config.prune.segments.account_history, Some(PruneMode::Distance(10_064)));
         assert_eq!(config.prune.segments.storage_history, Some(PruneMode::Distance(10_064)));
     }
@@ -506,15 +576,15 @@ mod tests {
         assert_eq!(config.prune.segments.transaction_lookup, None);
         assert_eq!(
             config.prune.segments.receipts,
-            Some(PruneMode::Distance(MINIMUM_HISTORY_DISTANCE))
+            Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE))
         );
         assert_eq!(
             config.prune.segments.account_history,
-            Some(PruneMode::Distance(MINIMUM_HISTORY_DISTANCE))
+            Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE))
         );
         assert_eq!(
             config.prune.segments.storage_history,
-            Some(PruneMode::Distance(MINIMUM_HISTORY_DISTANCE))
+            Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE))
         );
 
         let paris_block = chain_spec
@@ -522,6 +592,18 @@ mod tests {
             .block_number()
             .expect("mainnet Paris block should be known");
         assert_eq!(config.prune.segments.bodies_history, Some(PruneMode::Before(paris_block)));
+    }
+
+    #[test]
+    fn minimal_preset_matches_default_minimal_prune_config() {
+        let config = config_for_selections(
+            &BTreeMap::from([(SnapshotComponentType::AccountChangesets, ComponentSelection::All)]),
+            &empty_manifest(),
+            Some(SelectionPreset::Minimal),
+            None::<&reth_chainspec::ChainSpec>,
+        );
+
+        assert_eq!(&config.prune.segments, &DefaultPruningValues::get_global().minimal_prune_modes);
     }
 
     #[test]
@@ -556,87 +638,170 @@ mod tests {
             None::<&reth_chainspec::ChainSpec>,
         );
         let desc = describe_prune_config(&config);
-        assert!(desc.contains(&"sender_recovery=\"full\"".to_string()));
+        assert!(desc.iter().any(|d| d == "sender_recovery=\"full\""));
         // Bodies follows tx selection
-        assert!(desc.contains(&"bodies_history={ distance = 10064 }".to_string()));
-        assert!(desc.contains(&"receipts={ distance = 64 }".to_string()));
+        assert!(desc.iter().any(|d| d == "bodies_history={ distance = 10064 }"));
+        assert!(desc.iter().any(|d| d == "receipts={ distance = 64 }"));
     }
 
     #[test]
-    fn reset_index_stage_checkpoints_clears_only_rocksdb_index_stages() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = reth_db::init_db(dir.path(), reth_db::mdbx::DatabaseArguments::default()).unwrap();
-
-        // Simulate a fully synced node: set stage checkpoints at tip
-        let tip_checkpoint = StageCheckpoint::new(24_500_000);
-        {
-            let tx = db.tx_mut().unwrap();
-            for stage_id in INDEX_STAGE_IDS {
-                tx.put::<tables::StageCheckpoints>(stage_id.to_string(), tip_checkpoint).unwrap();
+    fn history_checkpoints_do_not_advertise_undownloaded_changesets() -> eyre::Result<()> {
+        let tip = 21_000_000;
+        let manifest = SnapshotManifest { block: tip, ..empty_manifest() };
+        let db = create_test_rw_db();
+        for (selection, expected) in [
+            (ComponentSelection::None, Some(tip)),
+            (ComponentSelection::Distance(1), Some(tip - 1)),
+            (ComponentSelection::Distance(tip + 1), None),
+            (ComponentSelection::Since(tip), Some(tip - 1)),
+            (ComponentSelection::Since(0), None),
+            (ComponentSelection::All, None),
+        ] {
+            let selections = BTreeMap::from([
+                (SnapshotComponentType::AccountChangesets, selection),
+                (SnapshotComponentType::StorageChangesets, selection),
+            ]);
+            let config = config_for_selections(
+                &selections,
+                &manifest,
+                None,
+                None::<&reth_chainspec::ChainSpec>,
+            );
+            let tx = db.tx_mut()?;
+            write_prune_checkpoints_tx(
+                &tx,
+                &config,
+                &selections,
+                &manifest,
+                true,
+                Some(tip),
+                None,
+            )?;
+            for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                let checkpoint = tx.get::<tables::PruneCheckpoints>(segment)?;
+                assert_eq!(checkpoint.map(|cp| cp.block_number), expected.map(Some), "{segment}");
+                if let (Some(boundary), Some(cp)) = (expected, checkpoint) {
+                    let modes = &config.prune.segments;
+                    let unwind =
+                        |block| modes.ensure_unwind_target_unpruned(tip, block, &[(segment, cp)]);
+                    let Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                        target_block,
+                        pruned_block,
+                        ..
+                    }) = unwind(boundary - 1)
+                    else {
+                        panic!("expected {segment} to be pruned through {boundary}");
+                    };
+                    assert_eq!((target_block, pruned_block), (boundary - 1, boundary));
+                    unwind(boundary)?;
+                }
             }
-            for segment in INDEX_PRUNE_SEGMENTS {
-                tx.put::<tables::PruneCheckpoints>(
-                    segment,
-                    PruneCheckpoint {
-                        block_number: Some(24_500_000),
-                        tx_number: None,
-                        prune_mode: PruneMode::Full,
-                    },
-                )
-                .unwrap();
-            }
-
-            // Sender recovery checkpoints should be preserved by reset.
-            tx.put::<tables::StageCheckpoints>("SenderRecovery".to_string(), tip_checkpoint)
-                .unwrap();
-            tx.put::<tables::PruneCheckpoints>(
-                PruneSegment::SenderRecovery,
-                PruneCheckpoint {
-                    block_number: Some(24_500_000),
-                    tx_number: None,
-                    prune_mode: PruneMode::Full,
-                },
-            )
-            .unwrap();
-            tx.commit().unwrap();
         }
+        Ok(())
+    }
 
-        // Reset
-        {
-            let tx = db.tx_mut().unwrap();
-            reset_index_stage_checkpoints_tx(&tx).unwrap();
-            tx.commit().unwrap();
-        }
-
-        // Verify stage checkpoints are at block 0
-        let tx = db.tx().unwrap();
-        for stage_id in INDEX_STAGE_IDS {
-            let checkpoint = tx
-                .get::<tables::StageCheckpoints>(stage_id.to_string())
-                .unwrap()
-                .expect("checkpoint should exist");
-            assert_eq!(checkpoint.block_number, 0, "stage {stage_id} should be reset to block 0");
-        }
-
-        // Verify prune checkpoints are deleted
-        for segment in INDEX_PRUNE_SEGMENTS {
-            assert!(
-                tx.get::<tables::PruneCheckpoints>(segment).unwrap().is_none(),
-                "prune checkpoint for {segment} should be deleted"
+    #[test]
+    fn history_checkpoints_preserve_source_pruning_boundary() -> eyre::Result<()> {
+        let snapshot_block = 21_000_000;
+        let manifest = SnapshotManifest { block: snapshot_block, ..empty_manifest() };
+        let selected_boundary = 20_500_000;
+        let distance = snapshot_block - selected_boundary;
+        let since = selected_boundary + 1;
+        let selections = BTreeMap::from([
+            (SnapshotComponentType::AccountChangesets, ComponentSelection::Distance(distance)),
+            (SnapshotComponentType::StorageChangesets, ComponentSelection::Since(since)),
+        ]);
+        let config =
+            config_for_selections(&selections, &manifest, None, None::<&reth_chainspec::ChainSpec>);
+        let db = create_test_rw_db();
+        for (existing_boundary, expected) in [
+            (None, selected_boundary),
+            (Some(20_000_000), selected_boundary),
+            (Some(20_750_000), 20_750_000),
+        ] {
+            let tx = db.tx_mut()?;
+            let source = PruneCheckpoint {
+                block_number: existing_boundary,
+                tx_number: Some(100),
+                prune_mode: PruneMode::Full,
+            };
+            set_history_checkpoints(&tx, source, source);
+            write_prune_checkpoints_tx(&tx, &config, &selections, &manifest, true, None, None)?;
+            let boundary = PruneCheckpoint::pruned_through(expected);
+            assert_eq!(
+                history_checkpoints(&tx)?,
+                [PruneMode::Distance(distance), PruneMode::Before(since)]
+                    .map(|prune_mode| Some(PruneCheckpoint { prune_mode, ..boundary }))
             );
         }
+        Ok(())
+    }
 
-        // Verify sender checkpoints are left untouched.
-        let sender_stage_checkpoint = tx
-            .get::<tables::StageCheckpoints>("SenderRecovery".to_string())
-            .unwrap()
-            .expect("sender checkpoint should exist");
-        assert_eq!(sender_stage_checkpoint.block_number, tip_checkpoint.block_number);
+    #[test]
+    fn snapshot_without_metadata_table_uses_v1() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = reth_db::create_db(dir.path(), mdbx::DatabaseArguments::test())?;
+        assert!(!snapshot_uses_v2(&db.tx()?, &BTreeMap::new())?);
+        Ok(())
+    }
 
-        let sender_prune_checkpoint = tx
-            .get::<tables::PruneCheckpoints>(PruneSegment::SenderRecovery)
-            .unwrap()
-            .expect("sender prune checkpoint should exist");
-        assert_eq!(sender_prune_checkpoint.block_number, Some(tip_checkpoint.block_number));
+    #[test]
+    fn rejects_unsupported_snapshot_layouts() -> eyre::Result<()> {
+        let db = create_test_rw_db();
+        let tx = db.tx_mut()?;
+        let selections =
+            BTreeMap::from([(SnapshotComponentType::TransactionSenders, ComponentSelection::All)]);
+        for bytes in [
+            b"invalid".as_slice(),
+            br#"{}"#,
+            br#"{"future_flag":true,"account_history_in_rocksdb":false}"#,
+        ] {
+            tx.put::<tables::Metadata>(keys::STORAGE_SETTINGS.to_owned(), bytes.to_vec())?;
+            assert!(!snapshot_uses_v2(&tx, &selections)?);
+        }
+        for flag in ["account_history_in_rocksdb", "transaction_senders_in_static_files"] {
+            set_layout(&tx, serde_json::json!({(flag): true, "unknown": [1]}));
+            assert_eq!(
+                snapshot_uses_v2(&tx, &selections).unwrap_err().to_string(),
+                format!("Unsupported legacy snapshot setting for this download: {flag}=true")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bodies_checkpoint_preserves_transaction_progress() -> eyre::Result<()> {
+        let db = create_test_rw_db();
+        let manifest = SnapshotManifest { block: 24, ..empty_manifest() };
+        let mut config = Config::default();
+        config.prune.segments.bodies_history = Some(PruneMode::Before(13));
+        let source = PruneCheckpoint { tx_number: Some(16), ..PruneCheckpoint::pruned_through(15) };
+        for (first_tx_num, prior, block, tx_number) in
+            [(0, None, 9, None), (8, None, 9, Some(7)), (8, Some(source), 15, Some(16))]
+        {
+            let tx = db.tx_mut()?;
+            tx.put::<tables::BlockBodyIndices>(
+                9,
+                StoredBlockBodyIndices { first_tx_num, tx_count: 0 },
+            )?;
+            write_prune_checkpoints_tx(
+                &tx,
+                &config,
+                &BTreeMap::new(),
+                &manifest,
+                true,
+                Some(9),
+                prior,
+            )?;
+            assert_eq!(
+                tx.get::<tables::PruneCheckpoints>(PruneSegment::Bodies)?,
+                Some(PruneCheckpoint {
+                    block_number: Some(block),
+                    tx_number,
+                    prune_mode: PruneMode::Before(13),
+                })
+            );
+        }
+        Ok(())
     }
 }

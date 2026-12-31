@@ -1,7 +1,7 @@
 use jsonrpsee::server::ServerConfigBuilder;
 use reth_node_core::{args::RpcServerArgs, utils::get_or_create_jwt_secret_from_path};
 use reth_rpc::ValidationApiConfig;
-use reth_rpc_eth_types::{EthConfig, EthStateCacheConfig, GasPriceOracleConfig};
+use reth_rpc_eth_types::{EthConfig, EthStateCacheConfig, GasPriceOracleConfig, LogFilterLimits};
 use reth_rpc_layer::{JwtError, JwtSecret};
 use reth_rpc_server_types::RpcModuleSelection;
 use std::{net::SocketAddr, path::PathBuf};
@@ -52,7 +52,7 @@ pub trait RethRpcServerConfig {
     fn http_ws_server_builder(&self) -> ServerConfigBuilder;
 
     /// Returns the default ipc server builder
-    fn ipc_server_builder(&self) -> IpcServerBuilder<Identity, Identity>;
+    fn ipc_server_builder(&self) -> IpcServerBuilder<Identity>;
 
     /// Creates the [`RpcServerConfig`] from cli args.
     fn rpc_server_config(&self) -> RpcServerConfig;
@@ -75,7 +75,7 @@ pub trait RethRpcServerConfig {
     /// the filesystem. This file can then be used to provision the counterpart client.
     ///
     /// The `default_jwt_path` provided as an argument will be used as the default location for the
-    /// jwt secret in case the `auth_jwtsecret` argument is not provided.
+    /// jwt secret in case neither `--authrpc.jwtsecret` nor `--authrpc.jwtsecret-hex` is provided.
     fn auth_jwt_secret(&self, default_jwt_path: PathBuf) -> Result<JwtSecret, JwtError>;
 
     /// Returns the configured jwt secret key for the regular rpc servers, if any.
@@ -101,9 +101,23 @@ impl RethRpcServerConfig for RpcServerArgs {
             .max_trace_filter_blocks(self.rpc_max_trace_filter_blocks)
             .max_blocks_per_filter(self.rpc_max_blocks_per_filter.unwrap_or_max())
             .max_logs_per_response(self.rpc_max_logs_per_response.unwrap_or_max() as usize)
+            .max_active_filters(
+                self.rpc_max_active_filters.0.map(|max| usize::try_from(max).unwrap_or(usize::MAX)),
+            )
+            .log_filter_limits(LogFilterLimits {
+                max_addresses: self
+                    .rpc_max_filter_addresses
+                    .0
+                    .map(|max| usize::try_from(max).unwrap_or(usize::MAX)),
+                max_topics: self
+                    .rpc_max_filter_topics
+                    .0
+                    .map(|max| usize::try_from(max).unwrap_or(usize::MAX)),
+            })
             .eth_proof_window(self.rpc_eth_proof_window)
             .rpc_gas_cap(self.rpc_gas_cap)
             .rpc_max_simulate_blocks(self.rpc_max_simulate_blocks)
+            .rpc_max_trace_bytes(self.max_trace_bytes())
             .compute_state_root_for_eth_simulate(self.rpc_compute_state_root_for_eth_simulate)
             .state_cache(self.state_cache_config())
             .gpo_config(self.gas_price_oracle_config())
@@ -112,12 +126,17 @@ impl RethRpcServerConfig for RpcServerArgs {
             .raw_tx_forwarder(self.rpc_forwarder.clone())
             .rpc_evm_memory_limit(self.rpc_evm_memory_limit)
             .force_blob_sidecar_upcasting(self.rpc_force_blob_sidecar_upcasting)
+            .max_response_size(self.rpc_max_response_size_bytes() as usize)
     }
 
     fn flashbots_config(&self) -> ValidationApiConfig {
         ValidationApiConfig {
             disallow: self.builder_disallow.clone().unwrap_or_default(),
-            validation_window: self.rpc_eth_proof_window,
+            // the proof window defaults to 0, which would reject any submission whose parent is
+            // behind the tip, so it can only widen the default window
+            validation_window: self
+                .rpc_eth_proof_window
+                .max(ValidationApiConfig::DEFAULT_VALIDATION_WINDOW),
         }
     }
 
@@ -125,8 +144,13 @@ impl RethRpcServerConfig for RpcServerArgs {
         EthStateCacheConfig {
             max_blocks: self.rpc_state_cache.max_blocks,
             max_receipts: self.rpc_state_cache.max_receipts,
-            max_headers: self.rpc_state_cache.max_headers,
             max_bals: self.rpc_state_cache.max_bals,
+            max_blocks_bytes: self.rpc_state_cache.max_blocks_bytes,
+            max_receipts_bytes: self.rpc_state_cache.max_receipts_bytes,
+            max_bals_bytes: self.rpc_state_cache.max_bals_bytes,
+            idle_timeout: self.rpc_state_cache.idle_timeout,
+            cache_computed_bals: self.rpc_state_cache.cache_computed_bals,
+            prewarm_bals: self.rpc_state_cache.prewarm_bals,
             max_concurrent_db_requests: self.rpc_state_cache.max_concurrent_db_requests,
             max_cached_tx_hashes: self.rpc_state_cache.max_cached_tx_hashes,
         }
@@ -179,7 +203,7 @@ impl RethRpcServerConfig for RpcServerArgs {
             .max_subscriptions_per_connection(self.rpc_max_subscriptions_per_connection.get())
     }
 
-    fn ipc_server_builder(&self) -> IpcServerBuilder<Identity, Identity> {
+    fn ipc_server_builder(&self) -> IpcServerBuilder<Identity> {
         IpcServerBuilder::default()
             .max_subscriptions_per_connection(self.rpc_max_subscriptions_per_connection.get())
             .max_request_body_size(self.rpc_max_request_size_bytes())
@@ -213,7 +237,13 @@ impl RethRpcServerConfig for RpcServerArgs {
                 .with_http_address(socket_address)
                 .with_http(self.http_ws_server_builder())
                 .with_http_cors(self.http_corsdomain.clone())
-                .with_http_disable_compression(self.http_disable_compression);
+                .with_http_vhosts(self.http_vhosts.clone())
+                .with_http_disable_compression(self.http_disable_compression)
+                .with_http_compression_algorithms(self.http_compression_algorithms.clone())
+                .with_http_decompression(
+                    self.http_decompression_algorithms.clone(),
+                    self.rpc_max_request_size_bytes(),
+                );
         }
 
         if self.ws {
@@ -243,19 +273,24 @@ impl RethRpcServerConfig for RpcServerArgs {
         let mut builder = AuthServerConfig::builder(jwt_secret).socket_addr(address);
         if self.auth_ipc {
             builder = builder
-                .ipc_endpoint(self.auth_ipc_path.clone())
+                .ipc_endpoint(self.auth_ipc_path().to_string())
                 .with_ipc_config(self.ipc_server_builder());
         }
         Ok(builder.build())
     }
 
     fn auth_jwt_secret(&self, default_jwt_path: PathBuf) -> Result<JwtSecret, JwtError> {
-        match self.auth_jwtsecret.as_ref() {
-            Some(fpath) => {
-                debug!(target: "reth::cli", user_path=?fpath, "Reading JWT auth secret file");
-                JwtSecret::from_file(fpath)
+        if let Some(secret) = self.auth_jwtsecret_hex {
+            debug!(target: "reth::cli", "Using JWT auth secret from hex");
+            Ok(secret)
+        } else {
+            match self.auth_jwtsecret.as_ref() {
+                Some(fpath) => {
+                    debug!(target: "reth::cli", user_path=?fpath, "Reading JWT auth secret file");
+                    JwtSecret::from_file(fpath)
+                }
+                None => get_or_create_jwt_secret_from_path(&default_jwt_path),
             }
-            None => get_or_create_jwt_secret_from_path(&default_jwt_path),
         }
     }
 
@@ -266,19 +301,87 @@ impl RethRpcServerConfig for RpcServerArgs {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use clap::{Args, Parser};
     use reth_node_core::args::RpcServerArgs;
-    use reth_rpc_eth_types::RPC_DEFAULT_GAS_CAP;
+    use reth_rpc::ValidationApiConfig;
+    use reth_rpc_eth_types::{EthStateCacheConfig, RPC_DEFAULT_GAS_CAP};
+    use reth_rpc_layer::JwtSecret;
     use reth_rpc_server_types::{constants, RethRpcModule, RpcModuleSelection};
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-
-    use crate::config::RethRpcServerConfig;
+    use std::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        time::Duration,
+    };
 
     /// A helper type to parse Args more easily
     #[derive(Parser)]
     struct CommandParser<T: Args> {
         #[command(flatten)]
         args: T,
+    }
+
+    #[test]
+    fn rpc_cache_limits_reach_eth_config() {
+        let args = CommandParser::<RpcServerArgs>::parse_from(["reth"]).args;
+        assert_eq!(args.eth_config().cache, EthStateCacheConfig::default());
+
+        for (timeout, expected_timeout) in
+            [("0s", Duration::ZERO), ("2500ms", Duration::from_millis(2500))]
+        {
+            let args = CommandParser::<RpcServerArgs>::parse_from([
+                "reth",
+                "--rpc-cache.max-blocks",
+                "10",
+                "--rpc-cache.max-receipts",
+                "20",
+                "--rpc-cache.max-bals",
+                "30",
+                "--rpc-cache.max-blocks-bytes",
+                "1024",
+                "--rpc-cache.max-receipts-bytes",
+                "0",
+                "--rpc-cache.max-bals-bytes",
+                "4096",
+                "--rpc-cache.idle-timeout",
+                timeout,
+            ])
+            .args;
+            assert_eq!(
+                args.eth_config().cache,
+                EthStateCacheConfig {
+                    max_blocks: 10,
+                    max_receipts: 20,
+                    max_bals: 30,
+                    max_blocks_bytes: 1024,
+                    max_receipts_bytes: 0,
+                    max_bals_bytes: 4096,
+                    idle_timeout: expected_timeout,
+                    ..Default::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn flashbots_validation_window() {
+        let args = CommandParser::<RpcServerArgs>::parse_from(["reth"]).args;
+        assert_eq!(
+            args.flashbots_config().validation_window,
+            ValidationApiConfig::DEFAULT_VALIDATION_WINDOW
+        );
+
+        let args =
+            CommandParser::<RpcServerArgs>::parse_from(["reth", "--rpc.eth-proof-window", "1"])
+                .args;
+        assert_eq!(
+            args.flashbots_config().validation_window,
+            ValidationApiConfig::DEFAULT_VALIDATION_WINDOW
+        );
+
+        let args =
+            CommandParser::<RpcServerArgs>::parse_from(["reth", "--rpc.eth-proof-window", "100"])
+                .args;
+        assert_eq!(args.flashbots_config().validation_window, 100);
     }
 
     #[test]
@@ -313,6 +416,38 @@ mod tests {
             config.ws().cloned().unwrap().into_selection(),
             RpcModuleSelection::standard_modules()
         );
+    }
+
+    #[test]
+    fn test_testing_namespace_requires_explicit_selection() {
+        let args = CommandParser::<RpcServerArgs>::parse_from([
+            "reth",
+            "--http",
+            "--http.api",
+            "all",
+            "--ws",
+            "--ws.api",
+            "all",
+        ])
+        .args;
+        let config = args.transport_rpc_module_config();
+        assert!(!config.contains_http(&RethRpcModule::Testing));
+        assert!(!config.contains_ws(&RethRpcModule::Testing));
+        assert!(!config.contains_ipc(&RethRpcModule::Testing));
+
+        let args = CommandParser::<RpcServerArgs>::parse_from([
+            "reth",
+            "--http",
+            "--http.api",
+            "eth,testing",
+            "--ws",
+            "--ws.api",
+            "eth,testing",
+        ])
+        .args;
+        let config = args.transport_rpc_module_config();
+        assert!(config.contains_http(&RethRpcModule::Testing));
+        assert!(config.contains_ws(&RethRpcModule::Testing));
     }
 
     #[test]
@@ -399,12 +534,23 @@ mod tests {
             "0",
             "--rpc-max-logs-per-response",
             "0",
+            "--rpc-max-active-filters",
+            "0",
+            "--rpc-max-filter-addresses",
+            "0",
+            "--rpc-max-filter-topics",
+            "0",
         ])
         .args;
 
         let config = args.eth_config().filter_config();
         assert_eq!(config.max_blocks_per_filter, Some(u64::MAX));
         assert_eq!(config.max_logs_per_response, Some(usize::MAX));
+        assert_eq!(config.max_active_filters, None);
+        assert_eq!(
+            config.log_filter_limits,
+            LogFilterLimits { max_addresses: None, max_topics: None }
+        );
     }
 
     #[test]
@@ -415,11 +561,36 @@ mod tests {
             "100",
             "--rpc-max-logs-per-response",
             "200",
+            "--rpc-max-active-filters",
+            "300",
+            "--rpc.max-filter-addresses",
+            "400",
+            "--rpc.max-filter-topics",
+            "500",
+            "--rpc.max-response-size",
+            "5",
         ])
         .args;
 
         let config = args.eth_config().filter_config();
         assert_eq!(config.max_blocks_per_filter, Some(100));
         assert_eq!(config.max_logs_per_response, Some(200));
+        assert_eq!(config.max_active_filters, Some(300));
+        assert_eq!(
+            config.log_filter_limits,
+            LogFilterLimits { max_addresses: Some(400), max_topics: Some(500) }
+        );
+        assert_eq!(config.max_response_size, Some(5 * 1024 * 1024));
+    }
+
+    #[test]
+    fn test_auth_jwt_secret_from_hex() {
+        let hex = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let args =
+            CommandParser::<RpcServerArgs>::parse_from(["reth", "--authrpc.jwtsecret-hex", hex])
+                .args;
+
+        let secret = args.auth_jwt_secret(std::env::temp_dir().join("unused.jwt")).unwrap();
+        assert_eq!(secret, JwtSecret::from_hex(hex).unwrap());
     }
 }

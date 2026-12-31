@@ -15,8 +15,8 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  RUST_VERSION: "1.95.0"
-  NIGHTLY_VERSION: nightly-2026-07-17
+  RUST_VERSION: "1.100.0"
+  NIGHTLY_VERSION: nightly-2026-12-31
 
 jobs:
   format:

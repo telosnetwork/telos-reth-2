@@ -1918,7 +1918,7 @@ mod tests {
     use super::*;
     use http::{header::CONTENT_TYPE, Request, Response};
     use http_body_util::BodyExt;
-    use jsonrpsee_server::{serve, HttpBody};
+    use jsonrpsee_server::{serve_with_graceful_shutdown, HttpBody};
     use std::{convert::Infallible, future::Future, sync::Mutex};
     use tokio::{net::TcpListener, task::JoinHandle};
     use tower::service_fn;
@@ -1955,7 +1955,9 @@ mod tests {
                     }
                 });
                 tokio::spawn(async move {
-                    serve(stream, service).await.unwrap();
+                    serve_with_graceful_shutdown(stream, service, std::future::pending())
+                        .await
+                        .unwrap();
                 });
             }
         });
@@ -1992,7 +1994,9 @@ mod tests {
                     }
                 });
                 tokio::spawn(async move {
-                    serve(stream, service).await.unwrap();
+                    serve_with_graceful_shutdown(stream, service, std::future::pending())
+                        .await
+                        .unwrap();
                 });
             }
         });

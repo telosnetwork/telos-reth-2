@@ -11,12 +11,13 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloy_consensus::BlockHeader;
 use reth_payload_primitives::{
     EngineApiMessageVersion, EngineObjectValidationError, InvalidPayloadAttributesError,
     NewPayloadError, PayloadAttributes, PayloadOrAttributes, PayloadTypes,
 };
-use reth_primitives_traits::{Block, RecoveredBlock, SealedBlock};
+use reth_primitives_traits::{Block, RecoveredBlock, SealedBlock, SealedHeader};
 use reth_storage_api::{errors::ProviderResult, StateProviderBox};
 use reth_trie_common::HashedPostState;
 use serde::{de::DeserializeOwned, Serialize};
@@ -186,6 +187,8 @@ pub trait PayloadValidator<Types: PayloadTypes>: Send + Sync + Unpin + 'static {
     /// This function validates the payload and converts it into a [`SealedBlock`] which contains
     /// the block hash but does not perform signature recovery on transactions.
     ///
+    /// Returns an [`Arc`] so a payload that already shares its block can hand it over uncloned.
+    ///
     /// This is more efficient than [`Self::ensure_well_formed_payload`] when signature recovery
     /// is not needed immediately or will be performed later.
     ///
@@ -194,7 +197,7 @@ pub trait PayloadValidator<Types: PayloadTypes>: Send + Sync + Unpin + 'static {
     fn convert_payload_to_block(
         &self,
         payload: Types::ExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError>;
+    ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError>;
 
     /// Ensures that the given payload does not violate any consensus rules that concern the block's
     /// layout.
@@ -203,24 +206,31 @@ pub trait PayloadValidator<Types: PayloadTypes>: Send + Sync + Unpin + 'static {
     /// fields.
     ///
     /// Implementers should ensure that the checks are done in the order that conforms with the
-    /// engine-API specification.
+    /// engine-API specification. Callers that recover senders separately use
+    /// [`Self::convert_payload_to_block`] directly, so required payload checks belong there.
     fn ensure_well_formed_payload(
         &self,
         payload: Types::ExecutionData,
     ) -> Result<RecoveredBlock<Self::Block>, NewPayloadError> {
-        let sealed_block = self.convert_payload_to_block(payload)?;
+        let sealed_block = Arc::unwrap_or_clone(self.convert_payload_to_block(payload)?);
         sealed_block.try_recover().map_err(|e| NewPayloadError::Other(e.into()))
     }
 
     /// Verifies payload post-execution w.r.t. hashed state updates.
+    ///
+    /// `state_updates` lazily yields the block's hashed post-state; call it only if the
+    /// implementation needs the executed state changes (the L1 default does not).
+    ///
+    /// `parent_header` is the parent header the engine resolved for the block.
     ///
     /// `parent_state` lazily builds the overlay-aware provider for the block's parent that the
     /// engine used for execution — resolving even a not-yet-canonical in-memory parent. It is only
     /// built if the implementation needs it (the L1 default does not).
     fn validate_block_post_execution_with_hashed_state<'a>(
         &self,
-        _state_updates: &dyn FnOnce() -> &'a HashedPostState,
+        _state_updates: impl FnOnce() -> &'a HashedPostState,
         _block: &RecoveredBlock<Self::Block>,
+        _parent_header: &SealedHeader<<Self::Block as Block>::Header>,
         _parent_state: impl FnOnce() -> ProviderResult<StateProviderBox>,
     ) -> Result<(), InsertBlockErrorKind>
     where

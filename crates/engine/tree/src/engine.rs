@@ -5,13 +5,15 @@ use crate::{
     chain::{ChainHandler, FromOrchestrator, HandlerEvent},
     download::{BlockDownloader, DownloadAction, DownloadOutcome},
 };
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Set, B256};
-use crossbeam_channel::Sender;
 use futures::{Stream, StreamExt};
+use reth_concurrency::sync::channel::Sender;
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineEvent};
 use reth_ethereum_primitives::EthPrimitives;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadTypes};
-use reth_primitives_traits::{Block, NodePrimitives, SealedBlock};
+use reth_primitives_traits::{Block, NodePrimitives};
 use std::{
     fmt::Display,
     task::{ready, Context, Poll},
@@ -86,7 +88,10 @@ where
                         return match ev {
                             HandlerEvent::BackfillAction(target) => {
                                 // bubble up backfill sync request
-                                self.downloader.on_action(DownloadAction::Clear);
+                                // Only a new run, not a target update, makes downloads stale.
+                                if matches!(target, BackfillAction::Start(_)) {
+                                    self.downloader.on_action(DownloadAction::Clear);
+                                }
                                 Poll::Ready(HandlerEvent::BackfillAction(target))
                             }
                             HandlerEvent::Event(ev) => {
@@ -113,9 +118,15 @@ where
 
             // advance the downloader
             if let Poll::Ready(outcome) = self.downloader.poll(cx) {
-                if let DownloadOutcome::Blocks(blocks) = outcome {
+                match outcome {
                     // delegate the downloaded blocks to the handler
-                    self.handler.on_event(FromEngine::DownloadedBlocks(blocks));
+                    DownloadOutcome::Blocks(blocks) => {
+                        self.handler.on_event(FromEngine::DownloadedBlocks(blocks))
+                    }
+                    DownloadOutcome::StartNumberMismatch(mismatch) => {
+                        self.handler.on_event(FromEngine::StartNumberMismatch(mismatch))
+                    }
+                    DownloadOutcome::NewDownloadStarted { .. } => {}
                 }
                 continue
             }
@@ -305,7 +316,9 @@ pub enum FromEngine<Req, B: Block> {
     /// Request from the engine.
     Request(Req),
     /// Downloaded blocks from the network.
-    DownloadedBlocks(Vec<SealedBlock<B>>),
+    DownloadedBlocks(Vec<SealedBlockWithAccessList<B>>),
+    /// A range download ended because its start header is not at the requested block number.
+    StartNumberMismatch(StartNumberMismatch<B::Header>),
 }
 
 impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
@@ -315,6 +328,9 @@ impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
             Self::Request(req) => write!(f, "Request({req})"),
             Self::DownloadedBlocks(blocks) => {
                 write!(f, "DownloadedBlocks({} blocks)", blocks.len())
+            }
+            Self::StartNumberMismatch(mismatch) => {
+                write!(f, "StartNumberMismatch({:?})", mismatch.header.num_hash())
             }
         }
     }
@@ -339,14 +355,50 @@ pub enum RequestHandlerEvent<T> {
 #[derive(Debug)]
 pub enum DownloadRequest {
     /// Download the given set of blocks.
-    BlockSet(B256Set),
+    BlockSet {
+        /// The hashes of the blocks to download.
+        hashes: B256Set,
+        /// Whether to also attempt to download the blocks' access lists.
+        access_lists: bool,
+    },
     /// Download the given range of blocks.
-    BlockRange(B256, u64),
+    BlockRange {
+        /// The highest block of the range. If the header at `start.hash` has another number, the
+        /// download ends with [`DownloadOutcome::StartNumberMismatch`].
+        start: BlockNumHash,
+        /// The number of blocks to download.
+        count: u64,
+        /// Whether to also attempt to download the blocks' access lists.
+        access_lists: bool,
+    },
 }
 
 impl DownloadRequest {
     /// Returns a [`DownloadRequest`] for a single block.
     pub fn single_block(hash: B256) -> Self {
-        Self::BlockSet(B256Set::from_iter([hash]))
+        Self::block_set(B256Set::from_iter([hash]))
+    }
+
+    /// Returns a [`DownloadRequest`] for the given set of blocks.
+    pub const fn block_set(hashes: B256Set) -> Self {
+        Self::BlockSet { hashes, access_lists: false }
+    }
+
+    /// Returns a [`DownloadRequest`] for `count` blocks, from `start` down.
+    pub const fn block_range(start: BlockNumHash, count: u64) -> Self {
+        Self::BlockRange { start, count, access_lists: false }
+    }
+
+    /// Configures whether the download should also attempt to fetch the blocks' access lists.
+    ///
+    /// Access list downloads are best-effort: blocks are returned without access list data if no
+    /// peer can serve them.
+    pub const fn with_access_lists(mut self, access_lists: bool) -> Self {
+        match &mut self {
+            Self::BlockSet { access_lists: al, .. } | Self::BlockRange { access_lists: al, .. } => {
+                *al = access_lists
+            }
+        }
+        self
     }
 }

@@ -128,15 +128,15 @@ where
     fn convert_payload_to_block(
         &self,
         payload: TelosExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
-        telos_ensure_well_formed_payload(self.chain_spec.as_ref(), payload)
+    ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
+        telos_ensure_well_formed_payload(self.chain_spec.as_ref(), payload).map(Arc::new)
     }
 
     fn ensure_well_formed_payload(
         &self,
         payload: TelosExecutionData,
     ) -> Result<RecoveredBlock<Self::Block>, NewPayloadError> {
-        let sealed = <Self as PayloadValidator<Types>>::convert_payload_to_block(self, payload)?;
+        let sealed = telos_ensure_well_formed_payload(self.chain_spec.as_ref(), payload)?;
         let hash = sealed.hash();
         let (sealed_header, body) = sealed.split_sealed_header_body();
         let senders = body

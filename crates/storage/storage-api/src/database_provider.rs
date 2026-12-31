@@ -11,13 +11,22 @@ use reth_db_api::{
 use reth_prune_types::PruneModes;
 use reth_storage_errors::provider::ProviderResult;
 
-/// Database provider.
-pub trait DBProvider: Sized {
+/// Provides shared access to a database transaction.
+#[auto_impl::auto_impl(&)]
+pub trait DbTxProvider {
     /// Underlying database transaction held by the provider.
-    type Tx: DbTx;
+    type Tx: DbTx + 'static;
 
+    /// Returns the underlying database transaction.
+    fn tx(&self) -> &Self::Tx;
+}
+
+/// Database provider.
+pub trait DBProvider: DbTxProvider + Sized {
     /// Returns a reference to the underlying transaction.
-    fn tx_ref(&self) -> &Self::Tx;
+    fn tx_ref(&self) -> &Self::Tx {
+        self.tx()
+    }
 
     /// Returns a mutable reference to the underlying transaction.
     fn tx_mut(&mut self) -> &mut Self::Tx;
@@ -74,27 +83,6 @@ pub trait DBProvider: Sized {
             Some(capacity) => capacity,
         };
         let mut cursor = self.tx_ref().cursor_read::<T>()?;
-        self.cursor_collect_with_capacity(&mut cursor, range, capacity)
-    }
-
-    /// Iterates over read only values in the given table and collects them into a vector.
-    fn cursor_collect<T: Table<Key = u64>>(
-        &self,
-        cursor: &mut impl DbCursorRO<T>,
-        range: impl RangeBounds<T::Key>,
-    ) -> ProviderResult<Vec<T::Value>> {
-        let capacity = range_size_hint(&range).unwrap_or(0);
-        self.cursor_collect_with_capacity(cursor, range, capacity)
-    }
-
-    /// Iterates over read only values in the given table and collects them into a vector with
-    /// capacity.
-    fn cursor_collect_with_capacity<T: Table<Key = u64>>(
-        &self,
-        cursor: &mut impl DbCursorRO<T>,
-        range: impl RangeBounds<T::Key>,
-        capacity: usize,
-    ) -> ProviderResult<Vec<T::Value>> {
         let mut items = Vec::with_capacity(capacity);
         for entry in cursor.walk_range(range)? {
             items.push(entry?.1);
@@ -156,9 +144,6 @@ pub trait DatabaseProviderFactory: Send + Sync {
     /// Create new read-write database provider.
     fn database_provider_rw(&self) -> ProviderResult<Self::ProviderRW>;
 }
-
-/// Helper type alias to get the associated transaction type from a [`DatabaseProviderFactory`].
-pub type FactoryTx<F> = <<F as DatabaseProviderFactory>::DB as Database>::TX;
 
 /// A trait which can be used to describe any factory-like type which returns a read-only provider.
 pub trait DatabaseProviderROFactory {

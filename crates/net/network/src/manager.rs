@@ -212,6 +212,13 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         &self.handle
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_recv_handle_message(
+        &mut self,
+    ) -> Result<NetworkHandleMessage<N>, mpsc::error::TryRecvError> {
+        self.from_handle_rx.as_mut().try_recv()
+    }
+
     /// Returns the secret key used for authenticating sessions.
     pub const fn secret_key(&self) -> SecretKey {
         self.swarm.sessions().secret_key()
@@ -261,6 +268,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             nat,
             handshake,
             eth_max_message_size,
+            p2p_max_payload_size,
             required_block_hashes,
         } = config;
 
@@ -298,6 +306,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             discovery_v4_config,
             discovery_v5_config,
             dns_discovery_config,
+            nat.clone(),
         )
         .await?;
         // need to retrieve the addr here since provided port could be `0`
@@ -317,6 +326,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             extra_protocols,
             handshake,
             eth_max_message_size,
+            p2p_max_payload_size,
             network_mode.is_stake(),
         );
 
@@ -738,6 +748,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             NetworkHandleMessage::DisconnectPeer(peer_id, reason) => {
                 self.swarm.sessions_mut().disconnect(peer_id, reason);
             }
+            NetworkHandleMessage::DisconnectSession(requests, reason) => {
+                let peer_id = *requests.peer_id();
+                // A reconnect gets a fresh request channel even when the peer ID stays the same.
+                if self.swarm.state().session_requests(&peer_id).is_some_and(|active| {
+                    active.to_session_tx.same_channel(&requests.to_session_tx)
+                }) {
+                    self.swarm.sessions().disconnect(peer_id, Some(reason));
+                }
+            }
             NetworkHandleMessage::BanPeer(peer_id) => {
                 self.swarm.peers_mut().ban_peer_by_admin(peer_id);
             }
@@ -775,6 +794,10 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 if let Some(transition) = self.swarm.sessions_mut().on_status_update(head) {
                     self.swarm.state_mut().update_fork_id(transition.current);
                 }
+            }
+            NetworkHandleMessage::SetForkFilter { fork_filter } => {
+                let fork_id = self.swarm.sessions_mut().set_fork_filter(fork_filter);
+                self.swarm.state_mut().update_fork_id(fork_id);
             }
             NetworkHandleMessage::GetPeerInfos(tx) => {
                 let _ = tx.send(self.get_peer_infos());
@@ -819,6 +842,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             SwarmEvent::IncomingTcpConnection { remote_addr, session_id } => {
                 trace!(target: "net", ?session_id, ?remote_addr, "Incoming connection");
                 self.metrics.total_incoming_connections.increment(1);
+                self.update_pending_connection_metrics();
                 self.metrics
                     .incoming_connections
                     .set(self.swarm.peers().num_inbound_connections() as f64);
@@ -863,6 +887,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 }
 
                 self.update_active_connection_metrics();
+                self.update_pending_connection_metrics();
 
                 let peer_kind = self
                     .swarm
@@ -962,6 +987,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                         .on_incoming_pending_session_gracefully_closed();
                 }
                 self.closed_sessions_metrics.incoming_pending.increment(1);
+                self.update_pending_connection_metrics();
                 self.metrics
                     .incoming_connections
                     .set(self.swarm.peers().num_inbound_connections() as f64);
@@ -1202,4 +1228,261 @@ impl<N: NetworkPrimitives> Future for NetworkManager<N> {
 struct NetworkManagerPollDurations {
     acc_network_handle: Duration,
     acc_swarm: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NetworkConfigBuilder, PeersConfig, SessionsConfig};
+    use futures::{future::poll_fn, task::noop_waker_ref};
+    use metrics::{atomics::AtomicU64, Gauge};
+    use reth_network_api::NetworkEventListenerProvider;
+    use reth_network_types::{PeerAddr, PeerKind, SessionLimits};
+    use reth_storage_api::noop::NoopProvider;
+    use reth_tasks::Runtime;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn rejected_dials_release_slots_and_refill() {
+        for limit in [Some(0), Some(1), None] {
+            let mut networks = Vec::new();
+            for index in 0..3 {
+                let sessions = SessionsConfig {
+                    limits: SessionLimits {
+                        max_pending_outbound: if index == 0 { limit } else { None },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+                    SecretKey::new(&mut rand::rng()),
+                    Runtime::test(),
+                )
+                .disable_discovery()
+                .listener_addr("127.0.0.1:0".parse().unwrap())
+                .peer_config(PeersConfig::test().with_max_outbound(2))
+                .sessions_config(sessions)
+                .build(NoopProvider::default());
+                networks.push(NetworkManager::new(config).await.unwrap());
+            }
+            let (local, remotes) = networks.split_first_mut().unwrap();
+            for remote in remotes.iter() {
+                local.swarm.peers_mut().add_and_connect_kind(
+                    *remote.peer_id(),
+                    PeerKind::Basic,
+                    PeerAddr::from_tcp(remote.swarm.listener().local_address()),
+                    None,
+                );
+            }
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(Pin::new(&mut *local).poll(&mut cx).is_pending());
+            assert_eq!(
+                local.swarm.peers().num_pending_outbound_connections(),
+                limit.map_or(2, |limit| limit as usize),
+            );
+            assert_eq!(local.swarm.peers().num_outbound_connections(), 0);
+            if limit == Some(0) {
+                continue
+            }
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut *local).poll(cx).is_pending());
+                    for remote in remotes.iter_mut() {
+                        assert!(Pin::new(remote).poll(cx).is_pending());
+                    }
+                    if local.swarm.peers().num_outbound_connections() == 2 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("rejected peers must be retried after session capacity becomes available");
+            assert_eq!(local.swarm.peers().num_pending_outbound_connections(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_replacement_refreshes_pending_connection_metrics() {
+        let config = || {
+            NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+                SecretKey::new(&mut rand::rng()),
+                Runtime::test(),
+            )
+            .disable_discovery()
+            .listener_addr("127.0.0.1:0".parse().unwrap())
+            .peer_config(PeersConfig::test())
+            .build(NoopProvider::default())
+        };
+        let mut local = NetworkManager::new(config()).await.unwrap();
+        let mut remote = NetworkManager::new(config()).await.unwrap();
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pending_outgoing = Arc::new(AtomicU64::new(0));
+        let total_pending = Arc::new(AtomicU64::new(0));
+        local.metrics.pending_outgoing_connections = Gauge::from_arc(pending_outgoing.clone());
+        local.metrics.total_pending_connections = Gauge::from_arc(total_pending.clone());
+        local.swarm.peers_mut().add_and_connect_kind(
+            *remote.peer_id(),
+            PeerKind::Basic,
+            PeerAddr::from_tcp(stalled.local_addr().unwrap()),
+            None,
+        );
+        assert!(futures::poll!(Pin::new(&mut local)).is_pending());
+        assert_eq!(f64::from_bits(pending_outgoing.load(Ordering::Relaxed)), 1.0);
+        remote.swarm.peers_mut().add_and_connect_kind(
+            *local.peer_id(),
+            PeerKind::Basic,
+            PeerAddr::from_tcp(local.local_addr()),
+            None,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut local).poll(cx).is_pending());
+                assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                if local.swarm.peers().num_inbound_connections() == 1 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(local.swarm.peers().num_pending_outbound_connections(), 0);
+        assert_eq!(f64::from_bits(pending_outgoing.load(Ordering::Relaxed)), 0.0);
+        assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
+    }
+
+    #[tokio::test]
+    async fn incoming_handshake_failure_refreshes_pending_connection_metrics() {
+        let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+            SecretKey::new(&mut rand::rng()),
+            Runtime::test(),
+        )
+        .disable_discovery()
+        .listener_addr("127.0.0.1:0".parse().unwrap())
+        .peer_config(PeersConfig::test())
+        .build(NoopProvider::default());
+        let mut network = NetworkManager::new(config).await.unwrap();
+        let total_pending = Arc::new(AtomicU64::new(0));
+        network.metrics.total_pending_connections = Gauge::from_arc(total_pending.clone());
+        let stream = TcpStream::connect(network.local_addr()).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut network).poll(cx).is_pending());
+                if network.swarm.sessions().num_pending_connections() == 1 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 1.0);
+        drop(stream);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut network).poll(cx).is_pending());
+                if network.swarm.sessions().num_pending_connections() == 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
+    }
+
+    #[tokio::test]
+    async fn queued_disconnect_only_closes_its_target_session() {
+        let config = || {
+            NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+                SecretKey::new(&mut rand::rng()),
+                Runtime::test(),
+            )
+            .disable_discovery()
+            .listener_addr("127.0.0.1:0".parse().unwrap())
+            .peer_config(PeersConfig {
+                incoming_ip_throttle_duration: Duration::ZERO,
+                ..PeersConfig::test()
+            })
+            .build(NoopProvider::default())
+        };
+        let mut local = NetworkManager::new(config()).await.unwrap();
+        let mut remote = NetworkManager::new(config()).await.unwrap();
+        let local_peer = *local.peer_id();
+        let remote_peer = *remote.peer_id();
+
+        let mut queued_disconnect = None;
+        for connected in [true, false, true] {
+            if connected {
+                remote.swarm.sessions_mut().dial_outbound(local.local_addr(), local_peer);
+            } else {
+                let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
+                local.handle().send_message(NetworkHandleMessage::DisconnectSession(
+                    requests.clone(),
+                    DisconnectReason::ProtocolBreach,
+                ));
+                // Pause command handling until the remote has reconnected under the same ID.
+                let Poll::Ready(Some(command)) = futures::poll!(local.from_handle_rx.next()) else {
+                    panic!("expected a queued disconnect")
+                };
+                queued_disconnect = Some(command);
+                local.swarm.sessions().disconnect(remote_peer, None);
+            }
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut local).poll(cx).is_pending());
+                    assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                    if local.swarm.state().session_requests(&remote_peer).is_some() == connected &&
+                        remote.swarm.state().session_requests(&local_peer).is_some() == connected
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("both managers must observe the connection change");
+        }
+
+        let mut events = remote.handle().event_listener();
+        local.on_handle_message(queued_disconnect.unwrap());
+        let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
+        // A distinct reason distinguishes this disconnect from the stale one.
+        local.handle().send_message(NetworkHandleMessage::DisconnectSession(
+            requests.clone(),
+            DisconnectReason::DisconnectRequested,
+        ));
+
+        let closed = tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut local).poll(cx).is_pending());
+                assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                while let Some(event) = std::task::ready!(events.poll_next_unpin(cx)) {
+                    if let NetworkEvent::Peer(PeerEvent::SessionClosed { peer_id, reason }) = event
+                    {
+                        return Poll::Ready((peer_id, reason))
+                    }
+                }
+                panic!("network events closed")
+            }),
+        )
+        .await
+        .expect("the replacement session must close only for its own disconnect");
+        assert_eq!(closed, (local_peer, Some(DisconnectReason::DisconnectRequested)));
+    }
 }

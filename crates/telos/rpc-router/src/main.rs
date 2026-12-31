@@ -4,7 +4,7 @@ use clap::Parser;
 use http::{header::CONTENT_TYPE, Method, Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::BodyExt;
-use jsonrpsee_server::{serve, HttpBody};
+use jsonrpsee_server::{serve_with_graceful_shutdown, HttpBody};
 use serde_json::{json, Value};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use telos_rpc_router::{readiness, BackendConfig, ReadinessConfig, RouterConfig, RpcRouter};
@@ -174,7 +174,9 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         });
         tokio::spawn(async move {
             let _connection_permit = connection_permit;
-            if let Err(error) = serve(stream, service).await {
+            if let Err(error) =
+                serve_with_graceful_shutdown(stream, service, std::future::pending()).await
+            {
                 warn!(%error, "HTTP connection failed");
             }
         });

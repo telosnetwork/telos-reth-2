@@ -7,7 +7,7 @@ use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::{stream::Stream, FutureExt};
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use rayon::prelude::*;
+use reth_concurrency::sync::rayon::prelude::*;
 use reth_config::config::HeadersConfig;
 use reth_consensus::HeaderValidator;
 use reth_network_p2p::{
@@ -279,50 +279,8 @@ where
         }
 
         // If the last (smallest) validated header attaches to the local head, validate it.
-        if let Some((last_header, head)) = validated
-            .last_mut()
-            .zip(self.local_head.as_ref())
-            .filter(|(last, head)| last.number() == head.number() + 1)
-        {
-            // Every header must be valid on its own
-            if let Err(error) = self.consensus.validate_header(&*last_header) {
-                trace!(target: "downloaders::headers", %error, "Failed to validate header");
-                return Err(HeadersResponseError {
-                    request,
-                    peer_id: Some(peer_id),
-                    error: DownloadError::HeaderValidation {
-                        hash: head.hash(),
-                        number: head.number(),
-                        error: Box::new(error),
-                    },
-                }
-                .into())
-            }
-
-            // If the header is valid on its own, but not against its parent, we return it as
-            // detached head error.
-            // In stage sync this will trigger an unwind because this means that the local head
-            // is not part of the chain the sync target is on. In other words, the downloader was
-            // unable to connect the sync target with the local head because the sync target and
-            // the local head or on different chains.
-            if let Err(error) = self.consensus.validate_header_against_parent(&*last_header, head) {
-                let local_head = head.clone();
-                // Replace the last header with a detached variant
-                error!(target: "downloaders::headers", %error, number = last_header.number(), hash = ?last_header.hash(), "Header cannot be attached to known canonical chain");
-
-                // Reset trackers so that we can start over the next time the sync target is
-                // updated.
-                // The expected event flow when that happens is that the node will unwind the local
-                // chain and restart the downloader.
-                self.reset();
-
-                return Err(HeadersDownloaderError::DetachedHead {
-                    local_head: Box::new(local_head),
-                    header: Box::new(last_header.clone()),
-                    error: Box::new(error),
-                }
-                .into())
-            }
+        if let Some(last_header) = validated.last() {
+            self.validate_attachment(last_header, request, peer_id)?;
         }
 
         // update tracked block info (falling block number)
@@ -330,6 +288,62 @@ where
             validated.last().expect("exists").number().saturating_sub(1);
         self.queued_validated_headers.extend(validated);
 
+        Ok(())
+    }
+
+    /// Validates `header` against the local head if it is the head's direct successor.
+    ///
+    /// Returns [`HeadersDownloaderError::DetachedHead`] if the header does not attach to it.
+    fn validate_attachment(
+        &mut self,
+        header: &SealedHeader<H::Header>,
+        request: HeadersRequest,
+        peer_id: PeerId,
+    ) -> Result<(), ReverseHeadersDownloaderError<H::Header>> {
+        let Some(head) =
+            self.local_head.as_ref().filter(|head| header.number() == head.number() + 1)
+        else {
+            return Ok(())
+        };
+        // Every header must be valid on its own
+        if let Err(error) = self.consensus.validate_header(header) {
+            trace!(target: "downloaders::headers", %error, "Failed to validate header");
+            return Err(HeadersResponseError {
+                request,
+                peer_id: Some(peer_id),
+                error: DownloadError::HeaderValidation {
+                    hash: head.hash(),
+                    number: head.number(),
+                    error: Box::new(error),
+                },
+            }
+            .into())
+        }
+
+        // If the header is valid on its own, but not against its parent, we return it as
+        // detached head error.
+        // In stage sync this will trigger an unwind because this means that the local head
+        // is not part of the chain the sync target is on. In other words, the downloader was
+        // unable to connect the sync target with the local head because the sync target and
+        // the local head or on different chains.
+        if let Err(error) = self.consensus.validate_header_against_parent(header, head) {
+            let local_head = head.clone();
+            // Replace the last header with a detached variant
+            error!(target: "downloaders::headers", %error, number = header.number(), hash = ?header.hash(), "Header cannot be attached to known canonical chain");
+
+            // Reset trackers so that we can start over the next time the sync target is
+            // updated.
+            // The expected event flow when that happens is that the node will unwind the local
+            // chain and restart the downloader.
+            self.reset();
+
+            return Err(HeadersDownloaderError::DetachedHead {
+                local_head: Box::new(local_head),
+                header: Box::new(header.clone()),
+                error: Box::new(error),
+            }
+            .into())
+        }
         Ok(())
     }
 
@@ -430,6 +444,9 @@ where
 
                 trace!(target: "downloaders::headers", head=?self.local_block_number(), hash=?target.hash(), number=%target.number(), "Received sync target");
 
+                // A target right above the local head has no batch below it to attach.
+                self.validate_attachment(&target, request, peer_id)?;
+
                 // This is the next block we need to start issuing requests from
                 let parent_block_number = target.number().saturating_sub(1);
                 self.on_block_number_update(target.number(), parent_block_number);
@@ -475,17 +492,19 @@ where
                     .into())
                 }
 
-                if (headers.len() as u64) != request.limit {
+                let received_headers = headers.len() as u64;
+                if received_headers > request.limit {
                     return Err(HeadersResponseError {
                         peer_id: Some(peer_id),
-                        error: DownloadError::HeadersResponseTooShort(GotExpected {
-                            got: headers.len() as u64,
+                        error: DownloadError::HeadersResponseTooLong(GotExpected {
+                            got: received_headers,
                             expected: request.limit,
                         }),
                         request,
                     }
                     .into())
                 }
+                let missing_headers = request.limit - received_headers;
 
                 // sort headers from highest to lowest block number
                 headers.sort_unstable_by_key(|h| Reverse(h.number()));
@@ -507,22 +526,48 @@ where
                     .into())
                 }
 
+                if missing_headers > 0 {
+                    self.metrics.partial_responses.increment(1);
+                }
+
                 // check if the response is the next expected
                 if highest.number() == self.next_chain_tip_block_number {
                     // is next response, validate it
                     self.process_next_headers(request, headers, peer_id)?;
+                    // request the missing headers before validating buffered responses, because a
+                    // buffered validation error returns early and would otherwise leave the
+                    // remainder of this range unrequested
+                    self.requeue_missing_headers(
+                        requested_block_number,
+                        received_headers,
+                        missing_headers,
+                    );
                     // try to validate all buffered responses blocked by this successful response
                     self.try_validate_buffered()
                         .map(Err::<(), ReverseHeadersDownloaderError<H::Header>>)
                         .transpose()?;
                 } else if highest.number() > self.existing_local_block_number() {
                     self.metrics.buffered_responses.increment(1.);
-                    // can't validate yet
+                    // can't validate yet. The missing headers are requested right away unless this
+                    // response fills the buffer, otherwise only once it is validated, so partial
+                    // responses can't keep growing the buffer past `max_buffered_responses`.
+                    let deferred_missing_headers =
+                        if self.buffered_responses.len() + 1 < self.max_buffered_responses {
+                            self.requeue_missing_headers(
+                                requested_block_number,
+                                received_headers,
+                                missing_headers,
+                            );
+                            0
+                        } else {
+                            missing_headers
+                        };
                     self.buffered_responses.push(OrderedHeadersResponse {
                         headers,
                         request,
                         peer_id,
-                    })
+                        deferred_missing_headers,
+                    });
                 }
 
                 Ok(())
@@ -537,6 +582,13 @@ where
     }
 
     fn penalize_peer(&self, peer_id: Option<PeerId>, error: &DownloadError) {
+        // An empty response is how a peer says it doesn't have the requested headers, not a bad
+        // message. If no peer can serve the range yet, penalizing it would ban every honest peer
+        // and the download could never finish. The request is retried either way.
+        if matches!(error, DownloadError::EmptyResponse) {
+            return
+        }
+
         // Penalize the peer for bad response
         if let Some(peer_id) = peer_id {
             trace!(target: "downloaders::headers", ?peer_id, %error, "Penalizing peer");
@@ -570,13 +622,23 @@ where
             match next_block_number.cmp(&self.next_chain_tip_block_number) {
                 Ordering::Less => return None,
                 Ordering::Equal => {
-                    let OrderedHeadersResponse { headers, request, peer_id } =
-                        PeekMut::pop(next_response);
+                    let OrderedHeadersResponse {
+                        headers,
+                        request,
+                        peer_id,
+                        deferred_missing_headers,
+                    } = PeekMut::pop(next_response);
                     self.metrics.buffered_responses.decrement(1.);
 
+                    let received_headers = headers.len() as u64;
                     if let Err(err) = self.process_next_headers(request, headers, peer_id) {
                         return Some(err)
                     }
+                    self.requeue_missing_headers(
+                        next_block_number,
+                        received_headers,
+                        deferred_missing_headers,
+                    );
                 }
                 Ordering::Greater => {
                     self.metrics.buffered_responses.decrement(1.);
@@ -596,6 +658,28 @@ where
         trace!(target: "downloaders::headers", ?request, "Submitting headers request");
         self.in_progress_queue.push(self.request_fut(request, priority));
         self.metrics.in_flight_requests.increment(1.);
+    }
+
+    /// Submits a high-priority request for the missing suffix of a partial response.
+    ///
+    /// Peers are allowed to respond with fewer headers than requested, for example due to
+    /// response size limits. Expects that the caller has verified that the response started at
+    /// `requested_block_number` and contained `received_headers` headers.
+    fn requeue_missing_headers(
+        &self,
+        requested_block_number: u64,
+        received_headers: u64,
+        missing_headers: u64,
+    ) {
+        if missing_headers > 0 {
+            self.submit_request(
+                HeadersRequest::falling(
+                    (requested_block_number - received_headers).into(),
+                    missing_headers,
+                ),
+                Priority::High,
+            );
+        }
     }
 
     fn request_fut(
@@ -723,6 +807,10 @@ where
 
                     trace!(target: "downloaders::headers", new=?target, "Request new sync target");
                     self.metrics.out_of_order_requests.increment(1);
+                    // Pending work for the old target may belong to another chain, and buffered
+                    // responses would block requests for the new range, so start over. The sync
+                    // target response sets the new request trackers.
+                    self.clear();
                     self.sync_target = Some(new_sync_target);
                     self.sync_target_request = Some(
                         self.request_fut(self.get_sync_target_request(tip.into()), Priority::High),
@@ -954,6 +1042,9 @@ struct OrderedHeadersResponse<H> {
     headers: Vec<H>,
     request: HeadersRequest,
     peer_id: PeerId,
+    /// Number of missing headers below a partial response that were not requested yet because
+    /// the response filled the buffer. They are requested once the response is validated.
+    deferred_missing_headers: u64,
 }
 
 // === impl OrderedHeadersResponse ===
@@ -1251,7 +1342,114 @@ mod tests {
     use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
     use assert_matches::assert_matches;
     use reth_consensus::test_utils::TestConsensus;
-    use reth_network_p2p::test_utils::TestHeadersClient;
+    use reth_network_p2p::{
+        download::DownloadClient, error::PeerRequestResult, test_utils::TestHeadersClient,
+    };
+    use reth_network_peers::WithPeerId;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        Mutex,
+    };
+
+    #[derive(Clone, Debug)]
+    struct CappedHeadersClient {
+        responses: Arc<Mutex<Vec<Header>>>,
+        requests: Arc<Mutex<Vec<HeadersRequest>>>,
+        bad_messages: Arc<AtomicU64>,
+        response_limit: usize,
+    }
+
+    impl CappedHeadersClient {
+        fn new(responses: Vec<Header>, response_limit: usize) -> Self {
+            Self {
+                responses: Arc::new(Mutex::new(responses)),
+                requests: Default::default(),
+                bad_messages: Default::default(),
+                response_limit,
+            }
+        }
+
+        fn numeric_requests(&self) -> Vec<(u64, u64)> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|request| request.start.as_number().map(|start| (start, request.limit)))
+                .collect()
+        }
+
+        fn bad_message_count(&self) -> u64 {
+            self.bad_messages.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    impl DownloadClient for CappedHeadersClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {
+            self.bad_messages.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+
+        fn num_connected_peers(&self) -> usize {
+            1
+        }
+    }
+
+    impl HeadersClient for CappedHeadersClient {
+        type Header = Header;
+        type Output = futures::future::Ready<PeerRequestResult<Vec<Header>>>;
+
+        fn get_headers_with_priority(
+            &self,
+            request: HeadersRequest,
+            _priority: Priority,
+        ) -> Self::Output {
+            self.requests.lock().unwrap().push(request.clone());
+            let mut responses = self.responses.lock().unwrap();
+            let response_length = request.limit.min(self.response_limit as u64) as usize;
+            let response = responses.drain(..response_length).collect();
+
+            futures::future::ready(Ok(WithPeerId::new(PeerId::default(), response)))
+        }
+    }
+
+    /// Never answers requests starting at `stalled_start` and answers every other request with
+    /// only its first header.
+    #[derive(Clone, Debug)]
+    struct StallingHeadersClient {
+        stalled_start: u64,
+    }
+
+    impl DownloadClient for StallingHeadersClient {
+        fn report_bad_message(&self, _peer_id: PeerId) {}
+
+        fn num_connected_peers(&self) -> usize {
+            1
+        }
+    }
+
+    impl HeadersClient for StallingHeadersClient {
+        type Header = Header;
+        type Output = futures::future::Either<
+            futures::future::Pending<PeerRequestResult<Vec<Header>>>,
+            futures::future::Ready<PeerRequestResult<Vec<Header>>>,
+        >;
+
+        fn get_headers_with_priority(
+            &self,
+            request: HeadersRequest,
+            _priority: Priority,
+        ) -> Self::Output {
+            let start = request.start.as_number().unwrap();
+            if start == self.stalled_start {
+                return futures::future::Either::Left(futures::future::pending())
+            }
+
+            let response = vec![Header { number: start, ..Default::default() }];
+            futures::future::Either::Right(futures::future::ready(Ok(WithPeerId::new(
+                PeerId::default(),
+                response,
+            ))))
+        }
+    }
 
     /// Tests that `replace_number` works the same way as `Option::replace`
     #[test]
@@ -1381,6 +1579,14 @@ mod tests {
         assert_eq!(request.limit, 1);
     }
 
+    #[test]
+    fn default_request_limit_matches_sync_config() {
+        assert_eq!(
+            ReverseHeadersDownloaderBuilder::default().request_limit,
+            HeadersConfig::default().downloader_request_limit
+        );
+    }
+
     /// Tests that request calc works
     #[test]
     fn test_next_request() {
@@ -1415,6 +1621,7 @@ mod tests {
             headers: vec![],
             request: HeadersRequest { start: hi.into(), limit: 0, direction: Default::default() },
             peer_id: Default::default(),
+            deferred_missing_headers: 0,
         });
 
         let lo = 0u64;
@@ -1422,10 +1629,37 @@ mod tests {
             headers: vec![],
             request: HeadersRequest { start: lo.into(), limit: 0, direction: Default::default() },
             peer_id: Default::default(),
+            deferred_missing_headers: 0,
         });
 
         assert_eq!(heap.pop().unwrap().block_number(), hi);
         assert_eq!(heap.pop().unwrap().block_number(), lo);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_detached_sync_target_above_the_local_head() {
+        let head = SealedHeader::<Header>::default();
+        let target = SealedHeader::seal_slow(Header {
+            number: 1,
+            parent_hash: B256::repeat_byte(1),
+            ..Default::default()
+        });
+        let client = Arc::new(TestHeadersClient::default());
+        client.extend(vec![target.as_ref().clone()]).await;
+        let consensus = TestConsensus::default();
+        consensus.set_fail_header_against_parent(true);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(Arc::clone(&client), Arc::new(consensus));
+        downloader.update_local_head(head.clone());
+        downloader.update_sync_target(SyncTarget::Tip(target.hash()));
+
+        let error = downloader.next().await.unwrap().unwrap_err();
+
+        assert_matches!(
+            error,
+            HeadersDownloaderError::DetachedHead { local_head, header, .. }
+                if *local_head == head && *header == target
+        );
     }
 
     #[tokio::test]
@@ -1546,5 +1780,217 @@ mod tests {
         assert_eq!(headers.capacity(), headers.len());
 
         assert!(downloader.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn downloads_capped_header_responses() {
+        let p3 = SealedHeader::default();
+        let p2 = child_header(&p3);
+        let p1 = child_header(&p2);
+        let p0 = child_header(&p1);
+
+        let client = CappedHeadersClient::new(
+            vec![p0.as_ref().clone(), p1.as_ref().clone(), p2.as_ref().clone()],
+            1,
+        );
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .stream_batch_size(1)
+            .request_limit(2)
+            .min_concurrent_requests(1)
+            .max_concurrent_requests(1)
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+        downloader.update_local_head(p3);
+        downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+
+        assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p0]);
+        assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p1]);
+        assert_eq!(downloader.next().await.unwrap().unwrap(), vec![p2]);
+        assert!(downloader.next().await.is_none());
+
+        assert_eq!(client.numeric_requests(), vec![(2, 2), (1, 1)]);
+        assert_eq!(client.bad_message_count(), 0);
+    }
+
+    #[test]
+    fn requeues_missing_headers_for_buffered_partial_response() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+        downloader.local_head = Some(SealedHeader::default());
+        downloader.sync_target = Some(SyncTargetBlock::from_number(10));
+        downloader.next_chain_tip_block_number = 10;
+
+        // a partial response that can't be validated yet is buffered, but the missing suffix must
+        // be requested immediately
+        let request = HeadersRequest::falling(5u64.into(), 3);
+        let response = vec![Header { number: 5, ..Default::default() }];
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), response)),
+        });
+
+        assert!(outcome.is_ok());
+        assert_eq!(downloader.buffered_responses.len(), 1);
+        assert_eq!(client.numeric_requests(), vec![(4, 2)]);
+        assert_eq!(client.bad_message_count(), 0);
+    }
+
+    #[test]
+    fn defers_missing_headers_of_partial_response_that_fills_buffer() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .max_buffered_responses(1)
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+        downloader.local_head = Some(SealedHeader::default());
+        downloader.sync_target = Some(SyncTargetBlock::from_number(10));
+        downloader.next_chain_tip_block_number = 10;
+
+        // a partial response that fills the buffer is buffered without requesting the missing
+        // suffix.
+        let request = HeadersRequest::falling(5u64.into(), 3);
+        let response = vec![Header { number: 5, ..Default::default() }];
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), response)),
+        });
+
+        assert!(outcome.is_ok());
+        assert_eq!(downloader.buffered_responses.len(), 1);
+        assert!(client.numeric_requests().is_empty());
+
+        // the next expected response validates the buffered one, which requests the suffix.
+        let request = HeadersRequest::falling(10u64.into(), 5);
+        let response =
+            (6..=10).rev().map(|number| Header { number, ..Default::default() }).collect();
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), response)),
+        });
+
+        assert!(outcome.is_ok());
+        assert!(downloader.buffered_responses.is_empty());
+        assert_eq!(downloader.next_chain_tip_block_number, 4);
+        assert_eq!(client.numeric_requests(), vec![(4, 2)]);
+        assert_eq!(client.bad_message_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_responses_keep_buffer_bounded() {
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .request_limit(10)
+            .max_buffered_responses(2)
+            .build(StallingHeadersClient { stalled_start: 30 }, Arc::new(TestConsensus::default()));
+        downloader.local_head = Some(SealedHeader::default());
+        downloader.sync_target = Some(SyncTargetBlock::from_number(31));
+        downloader.next_request_block_number = 30;
+        downloader.next_chain_tip_block_number = 30;
+
+        // The next expected range never arrives and every other request gets a one-header
+        // response, so nothing buffered can be validated.
+        assert!(futures::poll!(downloader.next()).is_pending());
+
+        // The buffer may exceed `max_buffered_responses` by the requests already in flight: the two
+        // lower ranges plus the one suffix requested while the buffer had room.
+        assert_eq!(downloader.buffered_responses.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn new_tip_discards_pending_work_of_old_target() {
+        let mut chain = vec![SealedHeader::default()];
+        for _ in 0..10 {
+            chain.push(child_header(chain.last().unwrap()));
+        }
+        let mut fork = chain[..4].to_vec();
+        for _ in 0..8 {
+            let mut child = child_header(fork.last().unwrap()).unseal();
+            child.timestamp += 1;
+            fork.push(SealedHeader::seal_slow(child));
+        }
+
+        let client = Arc::new(TestHeadersClient::default());
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .max_buffered_responses(2)
+            .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
+        downloader.update_local_head(chain[0].clone());
+
+        // An old download toward the fork tip left validated headers and a full response buffer.
+        downloader.sync_target = Some(SyncTargetBlock::from_hash(fork[11].hash()));
+        downloader.queued_validated_headers = fork[8..].iter().rev().cloned().collect();
+        for header in [&fork[7], &fork[5]] {
+            downloader.buffered_responses.push(OrderedHeadersResponse {
+                headers: vec![header.as_ref().clone()],
+                request: HeadersRequest::falling(header.number.into(), 1),
+                peer_id: PeerId::default(),
+                deferred_missing_headers: 0,
+            });
+        }
+
+        downloader.update_sync_target(SyncTarget::Tip(chain[10].hash()));
+        client.extend(chain[1..].iter().rev().map(|header| header.as_ref().clone())).await;
+
+        let headers = downloader.next().await.unwrap().unwrap();
+        assert_eq!(headers, chain[1..].iter().rev().cloned().collect::<Vec<_>>());
+        assert!(downloader.next().await.is_none());
+    }
+
+    #[test]
+    fn rejects_over_long_headers_response() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+
+        let request = HeadersRequest::falling(5u64.into(), 1);
+        let response = vec![
+            Header { number: 5, ..Default::default() },
+            Header { number: 4, ..Default::default() },
+        ];
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), response)),
+        });
+
+        assert_matches!(
+            outcome,
+            Err(ReverseHeadersDownloaderError::Response(err))
+                if matches!(err.error, DownloadError::HeadersResponseTooLong(_))
+        );
+        assert!(client.numeric_requests().is_empty());
+    }
+
+    #[test]
+    fn retries_empty_headers_response_without_penalty() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+
+        // a peer that doesn't have the requested range answers with no headers
+        let request = HeadersRequest::falling(10u64.into(), 5);
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), Vec::new())),
+        });
+        let err = match outcome {
+            Err(ReverseHeadersDownloaderError::Response(err)) => err,
+            other => panic!("expected a response error, got {other:?}"),
+        };
+        assert_matches!(err.error, DownloadError::EmptyResponse);
+
+        downloader.on_headers_error(err);
+        assert_eq!(client.numeric_requests(), vec![(10, 5)]);
+        assert_eq!(client.bad_message_count(), 0);
+    }
+
+    #[test]
+    fn penalizes_malformed_headers_response() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+
+        downloader.on_headers_error(Box::new(HeadersResponseError {
+            request: HeadersRequest::falling(5u64.into(), 1),
+            peer_id: Some(PeerId::default()),
+            error: DownloadError::HeadersResponseTooLong(GotExpected { got: 2, expected: 1 }),
+        }));
+        assert_eq!(client.bad_message_count(), 1);
     }
 }

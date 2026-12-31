@@ -22,7 +22,7 @@ use crate::{
         BlockRangeInfo, EthVersion, SessionId,
     },
 };
-use alloy_eips::merge::EPOCH_SLOTS;
+use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
 use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
@@ -49,14 +49,14 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::PollSender;
-use tracing::{debug, trace};
+use tracing::{debug, error, trace};
 
 /// The recommended interval at which to check if a new range update should be sent to the remote
 /// peer.
 ///
 /// Updates are only sent when the block height has advanced by at least one epoch (32 blocks)
 /// since the last update. The interval is set to one epoch duration in seconds.
-pub(super) const RANGE_UPDATE_INTERVAL: Duration = Duration::from_secs(EPOCH_SLOTS * 12);
+pub(super) const RANGE_UPDATE_INTERVAL: Duration = EPOCH_DURATION;
 
 // Constants for timeout updating.
 
@@ -102,6 +102,13 @@ const RECEIVE_MESSAGE_BUDGET: usize = 16;
 /// message carrying many hashes. This limit counts individual items (hashes, transactions, blocks)
 /// rather than messages, so that many small messages don't trigger aggressive drops unnecessarily.
 const MAX_QUEUED_BROADCAST_ITEMS: usize = 4096;
+
+/// How long a session waits for its disconnect message to be flushed before it gives up and
+/// closes anyway.
+///
+/// The flush can stay pending forever when the remote stops reading but keeps the connection open,
+/// which would otherwise keep the session (and the peer's slot) alive indefinitely.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared counter for in-flight broadcast items (tx hashes, transactions, blocks) across the
 /// bounded command channel, unbounded overflow channel, and session outgoing queue.
@@ -205,6 +212,8 @@ pub(crate) struct ActiveSession<N: NetworkPrimitives> {
     /// The last latest block number we sent in a range update
     /// Used to avoid sending unnecessary updates when block height hasn't changed significantly
     pub(crate) last_sent_latest_block: Option<u64>,
+    /// Deadline for flushing the disconnect message, armed when the disconnect starts.
+    pub(crate) disconnect_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<N: NetworkPrimitives> ActiveSession<N> {
@@ -237,9 +246,13 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// poll.
     ///
     /// Returns `true` if at least one message was handed to the connection.
+    ///
+    /// A readiness error closes the session: a satellite connection reports messages it already
+    /// accepted but the wire rejected through its readiness.
     fn poll_send_queued(&mut self, cx: &mut Context<'_>) -> Result<bool, EthStreamError> {
         let mut progress = false;
-        while self.conn.poll_ready_unpin(cx).is_ready() {
+        while let Poll::Ready(ready) = self.conn.poll_ready_unpin(cx) {
+            ready?;
             let Some(msg) = self.queued_outgoing.pop_front() else { break };
             progress = true;
             let res = match msg {
@@ -290,6 +303,12 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                             self.update_request_timeout(req.timestamp, Instant::now());
                         }
                         RequestState::Waiting(request) => {
+                            // The peer replied to a request id we handed out, but with the wrong
+                            // response type. This cancels the pending request, so it must cost the
+                            // peer reputation. Without the penalty the peer can kill any request we
+                            // send it, repeatedly and for free.
+                            debug!(target: "net::session", ?request_id, remote_peer_id=?self.remote_peer_id, "received response of wrong type");
+                            self.on_bad_message();
                             request.send_bad_response();
                         }
                         RequestState::TimedOut => {
@@ -384,6 +403,20 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 on_response!(resp, GetBlockAccessLists)
             }
             EthMessage::Cells(resp) => {
+                if let Some(req) = self.inflight_requests.get(&resp.request_id) &&
+                    let RequestState::Waiting(PeerRequest::GetCells { request, .. }) =
+                        &req.request &&
+                    let Err(err) = resp.message.validate_response(request)
+                {
+                    debug!(target: "net::session", request_id=?resp.request_id, %err, remote_peer_id=?self.remote_peer_id, "received invalid cells response");
+                    if let Some(req) = self.inflight_requests.remove(&resp.request_id) &&
+                        let RequestState::Waiting(request) = req.request
+                    {
+                        request.send_bad_response();
+                    }
+                    self.on_bad_message();
+                    return OnIncomingMessageOutcome::Ok
+                }
                 on_response!(resp, GetCells)
             }
             EthMessage::BlockRangeUpdate(msg) => {
@@ -475,7 +508,11 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
                 }
             }
             RequestState::Waiting(request) => {
-                // A different PeerRequest kind was pending for this id.
+                // A different PeerRequest kind was pending for this id: the peer answered an `eth`
+                // request with a `snap` message. Same as the wrong-type case above, this cancels
+                // the pending request and must be penalized.
+                debug!(target: "net::session", ?request_id, msg_id=?msg.message_id(), remote_peer_id=?self.remote_peer_id, "received snap response for non-snap request");
+                self.on_bad_message();
                 request.send_bad_response();
             }
             RequestState::TimedOut => {
@@ -507,10 +544,18 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
             return;
         }
 
+        if let PeerRequest::GetCells { request: cells, .. } = &request &&
+            let Err(err) = cells.cell_mask.validate(&cells.hashes, false)
+        {
+            error!(target: "net", peer_id=?self.remote_peer_id, %err, "Rejected invalid local cell request");
+            request.send_err_response(RequestError::InvalidRequest);
+            return
+        }
+
         let request_id = self.next_id();
         trace!(?request, peer_id=?self.remote_peer_id, ?request_id, "sending request to peer");
         let msg = match request.create_request_message(request_id) {
-            RequestMessage::Eth(msg) => msg.map_versioned(version).into(),
+            RequestMessage::Eth(msg) => msg.into(),
             RequestMessage::Snap(msg) => OutgoingMessage::Snap(msg),
         };
 
@@ -682,8 +727,16 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     fn poll_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         debug_assert!(self.is_disconnecting(), "not disconnecting");
 
-        // try to close the flush out the remaining Disconnect message
-        let _ = ready!(self.conn.poll_close_unpin(cx));
+        let deadline = self
+            .disconnect_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(DISCONNECT_TIMEOUT)));
+
+        // try to close the flush out the remaining Disconnect message, but don't wait forever: a
+        // peer that stops reading would otherwise pin this session.
+        if self.conn.poll_close_unpin(cx).is_pending() {
+            ready!(deadline.as_mut().poll(cx));
+            debug!(target: "net::session", remote_peer_id=?self.remote_peer_id, "timed out flushing disconnect");
+        }
         self.emit_disconnect(cx)
     }
 
@@ -983,12 +1036,11 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
             // Check if we should send a range update based on block height changes
             while interval.poll_tick(cx).is_ready() {
                 let current_latest = this.local_range_info.latest();
-                let should_send = if let Some(last_sent) = this.last_sent_latest_block {
-                    // Only send if block height has advanced by at least one epoch (32 blocks)
+                // The first update is always sent; after that, only send if block height has
+                // advanced by at least one epoch (32 blocks).
+                let should_send = this.last_sent_latest_block.is_none_or(|last_sent| {
                     current_latest.saturating_sub(last_sent) >= EPOCH_SLOTS
-                } else {
-                    true // First update, always send
-                };
+                });
 
                 if should_send {
                     this.queued_outgoing.push_back(
@@ -1024,6 +1076,12 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                 debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to flush connection");
                 return this.close_on_error(err, cx)
             }
+        }
+
+        // Polling sink readiness can start a keepalive disconnect. Arm its deadline before
+        // yielding, since the expired keepalive timer cannot wake the session again.
+        if this.is_disconnecting() {
+            return this.poll_disconnect(cx)
         }
 
         this.shrink_to_fit();
@@ -1181,6 +1239,10 @@ impl<N: NetworkPrimitives> OutgoingMessage<N> {
                 EthMessage::NewPooledTransactionHashes72(existing),
                 NewPooledTransactionHashes::Eth72(inc),
             ) => {
+                // One mask describes every blob transaction in the message.
+                if existing.cell_mask != inc.cell_mask {
+                    return Some(inc.into())
+                }
                 existing.hashes.extend(inc.hashes);
                 existing.sizes.extend(inc.sizes);
                 existing.types.extend(inc.types);
@@ -1272,7 +1334,7 @@ impl<N: NetworkPrimitives> QueuedOutgoingMessages<N> {
     }
 
     /// Pushes a pooled transaction hash announcement, merging into the last queued message if
-    /// it is the same variant (eth66, eth68, or eth72).
+    /// it is the same variant (eth66, eth68, or eth72) and has a compatible cell mask.
     pub(crate) fn push_pooled_hashes(&mut self, msg: NewPooledTransactionHashes) {
         let msg = if let Some(last) = self.messages.back_mut() {
             match last.try_merge_hashes(msg) {
@@ -1309,16 +1371,22 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{handle::PendingSessionEvent, start_pending_incoming_session};
-    use alloy_eips::eip2124::ForkFilter;
-    use alloy_primitives::B256;
+    use crate::session::{
+        conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
+    };
+    use alloy_eips::{
+        eip2124::ForkFilter,
+        eip7594::{Cell, MAX_BLOBS_PER_TX_FUSAKA},
+    };
+    use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire::{
-        handshake::EthHandshake, protocol::Protocol, EthNetworkPrimitives, EthStream,
-        GetBlockAccessLists, GetBlockBodies, HelloMessageWithProtocols, P2PStream, StatusBuilder,
-        UnauthedEthStream, UnauthedP2PStream, UnifiedStatus,
+        handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
+        EthNetworkPrimitives, EthStream, GetBlockAccessLists, GetBlockBodies,
+        HelloMessageWithProtocols, P2PStream, StatusBuilder, UnauthedEthStream, UnauthedP2PStream,
+        UnifiedStatus, MAX_PAYLOAD_SIZE,
     };
     use reth_eth_wire_types::{
         message::MAX_MESSAGE_SIZE,
@@ -1326,13 +1394,15 @@ mod tests {
             AccountRangeMessage, BlockAccessListsMessage, GetAccountRangeMessage,
             GetBlockAccessListsMessage,
         },
-        BlockAccessLists, EthMessageID, NewPooledTransactionHashes72,
+        BlockAccessLists, BlockHashNumber, CellMasks, Cells, EthMessageID, GetCells,
+        NewBlockHashes, NewPooledTransactionHashes72,
     };
     use reth_ethereum_forks::EthereumHardfork;
     use reth_network_p2p::error::RequestResult;
     use reth_network_peers::pk2id;
     use reth_network_types::session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT;
-    use secp256k1::{SecretKey, SECP256K1};
+    use secp256k1::SecretKey;
+    use std::future::poll_fn;
     use tokio::{
         net::{TcpListener, TcpStream},
         sync::mpsc,
@@ -1340,7 +1410,7 @@ mod tests {
 
     /// Returns a testing `HelloMessage` and new secretkey
     fn eth_hello(server_key: &SecretKey) -> HelloMessageWithProtocols {
-        HelloMessageWithProtocols::builder(pk2id(&server_key.public_key(SECP256K1))).build()
+        HelloMessageWithProtocols::builder(pk2id(&server_key.public_key())).build()
     }
 
     struct SessionBuilder<N: NetworkPrimitives = EthNetworkPrimitives> {
@@ -1377,8 +1447,8 @@ mod tests {
             let fork_filter = self.fork_filter.clone();
             let local_peer_id = self.local_peer_id;
             let mut hello = self.hello.clone();
-            let key = SecretKey::new(&mut rand_08::thread_rng());
-            hello.id = pk2id(&key.public_key(SECP256K1));
+            let key = SecretKey::new(&mut rand::rng());
+            hello.id = pk2id(&key.public_key());
             Box::pin(async move {
                 let outgoing = TcpStream::connect(local_addr).await.unwrap();
                 let sink = ECIESStream::connect(outgoing, key, local_peer_id).await.unwrap();
@@ -1405,6 +1475,7 @@ mod tests {
             tokio::task::spawn(start_pending_incoming_session(
                 Arc::new(EthHandshake::default()),
                 MAX_MESSAGE_SIZE,
+                MAX_PAYLOAD_SIZE,
                 disconnect_rx,
                 session_id,
                 stream,
@@ -1473,6 +1544,7 @@ mod tests {
                         ),
                         range_update_interval: None,
                         last_sent_latest_block: None,
+                        disconnect_deadline: None,
                     }
                 }
                 ev => {
@@ -1480,13 +1552,24 @@ mod tests {
                 }
             }
         }
+
+        async fn connect_idle_peer(&mut self) -> (ActiveSession<N>, EthPeerConnection<N>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client_tx, client_rx) = oneshot::channel();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(self.with_client_stream(addr, async move |peer| {
+                let _ = client_tx.send(peer);
+            }));
+            let (incoming, _) = listener.accept().await.unwrap();
+            (self.connect_incoming(incoming).await, client_rx.await.unwrap())
+        }
     }
 
     impl Default for SessionBuilder {
         fn default() -> Self {
             let (active_session_tx, active_session_rx) = mpsc::channel(100);
 
-            let (secret_key, pk) = SECP256K1.generate_keypair(&mut rand_08::thread_rng());
+            let (secret_key, pk) = secp256k1::generate_keypair(&mut rand::rng());
             let local_peer_id = pk2id(&pk);
 
             Self {
@@ -1533,6 +1616,22 @@ mod tests {
         (id, rx)
     }
 
+    /// Dispatches an `eth` `GetBlockBodies` request via
+    /// [`ActiveSession::on_internal_peer_request`] and returns the session-assigned request id plus
+    /// the caller's response receiver.
+    fn dispatch_block_bodies_request(
+        session: &mut ActiveSession<EthNetworkPrimitives>,
+    ) -> (u64, oneshot::Receiver<RequestResult<BlockBodies>>) {
+        let (response, rx) = oneshot::channel();
+        let deadline = session.request_deadline();
+        session.on_internal_peer_request(
+            PeerRequest::GetBlockBodies { request: GetBlockBodies(Vec::new()), response },
+            deadline,
+        );
+        let id = *session.inflight_requests.keys().next().expect("eth request tracked");
+        (id, rx)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_disconnect() {
         let mut builder = SessionBuilder::default();
@@ -1573,6 +1672,41 @@ mod tests {
                 ))
                 .unwrap();
             client_stream.flush().await.unwrap();
+
+            let msg = client_stream.next().await.unwrap().unwrap_err();
+            assert_eq!(msg.as_disconnected(), Some(DisconnectReason::ProtocolBreach));
+        });
+
+        let (tx, rx) = oneshot::channel();
+
+        tokio::task::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let session = builder.connect_incoming(incoming).await;
+            session.await;
+
+            tx.send(()).unwrap();
+        });
+
+        fut.await;
+        rx.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unsolicited_response_disconnects_with_protocol_breach() {
+        let mut builder = SessionBuilder::default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            assert_eq!(client_stream.version(), EthVersion::Eth71);
+            client_stream
+                .send(EthMessage::BlockAccessLists(RequestPair {
+                    request_id: 7,
+                    message: BlockAccessLists(vec![None; 1024]),
+                }))
+                .await
+                .unwrap();
 
             let msg = client_stream.next().await.unwrap().unwrap_err();
             assert_eq!(msg.as_disconnected(), Some(DisconnectReason::ProtocolBreach));
@@ -1762,35 +1896,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn snap_request_times_out() {
-        let mut builder = snap_session_builder();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = listener.local_addr().unwrap();
-        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
-            let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        });
-        tokio::task::spawn(fut);
-        let (incoming, _) = listener.accept().await.unwrap();
-        let mut session = builder.connect_incoming(incoming).await;
-
-        // Tiny timeout so the deadline (computed at insert) is already in the past.
-        session.internal_request_timeout.store(1, Ordering::Relaxed);
-        let (id, rx) = dispatch_snap_request(&mut session, 0);
-
-        // The first check resolves the caller with a timeout but keeps the entry so the session
-        // can escalate to a protocol breach.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!session.check_timed_out_requests(Instant::now()));
-        assert!(session.inflight_requests.contains_key(&id));
-        assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::Timeout);
-
-        // Once the breach timeout passes without a response, the session flags a protocol breach.
-        session.protocol_breach_request_timeout = Duration::from_millis(1);
-        assert!(session.check_timed_out_requests(Instant::now()));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn late_snap_response_is_consumed_without_penalty() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1804,9 +1909,10 @@ mod tests {
         let mut session = builder.connect_incoming(incoming).await;
 
         session.internal_request_timeout.store(1, Ordering::Relaxed);
-        let (id, _rx) = dispatch_snap_request(&mut session, 0);
+        let (id, rx) = dispatch_snap_request(&mut session, 0);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!session.check_timed_out_requests(Instant::now()));
+        assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::Timeout);
 
         // A response arriving after the timeout clears the entry without a bad-message report.
         let outcome = session.on_incoming_snap_message(SnapProtocolMessage::BlockAccessLists(
@@ -1849,6 +1955,246 @@ mod tests {
             builder.active_session_rx.next().await,
             Some(ActiveSessionMessage::BadMessage { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_type_eth_response_is_penalized() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
+            let _client_stream = client_stream;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        let (id, rx) = dispatch_block_bodies_request(&mut session);
+
+        // The peer knows this id because we sent it. Answering the GetBlockBodies with BlockHeaders
+        // cancels our request, so it must cost the peer reputation, otherwise the peer can kill
+        // every request we make for free.
+        let outcome = session.on_incoming_message(EthMessage::BlockHeaders(RequestPair {
+            request_id: id,
+            message: BlockHeaders(Vec::new()),
+        }));
+        assert!(matches!(outcome, OnIncomingMessageOutcome::Ok));
+        assert!(!session.inflight_requests.contains_key(&id));
+        assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::BadResponse);
+        assert!(matches!(
+            futures::FutureExt::now_or_never(builder.active_session_rx.next()).flatten(),
+            Some(ActiveSessionMessage::BadMessage { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matching_eth_response_is_not_penalized() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
+            let _client_stream = client_stream;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        let (id, rx) = dispatch_block_bodies_request(&mut session);
+
+        let outcome = session.on_incoming_message(EthMessage::BlockBodies(RequestPair {
+            request_id: id,
+            message: BlockBodies(Vec::new()),
+        }));
+        assert!(matches!(outcome, OnIncomingMessageOutcome::Ok));
+        assert!(!session.inflight_requests.contains_key(&id));
+        assert!(rx.await.unwrap().is_ok());
+        assert!(futures::FutureExt::now_or_never(builder.active_session_rx.next())
+            .flatten()
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snap_response_to_eth_request_is_penalized() {
+        let mut builder = snap_session_builder();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
+            let _client_stream = client_stream;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        // `eth` and `snap/2` requests share one id space, so a snap response can land on a pending
+        // eth request. It cancels that request just the same and is penalized the same way.
+        let (id, rx) = dispatch_block_bodies_request(&mut session);
+
+        let outcome = session.on_incoming_snap_message(SnapProtocolMessage::AccountRange(
+            AccountRangeMessage { request_id: id, accounts: Vec::new(), proof: Vec::new() },
+        ));
+        assert!(matches!(outcome, OnIncomingMessageOutcome::Ok));
+        assert!(!session.inflight_requests.contains_key(&id));
+        assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::BadResponse);
+        assert!(matches!(
+            futures::FutureExt::now_or_never(builder.active_session_rx.next()).flatten(),
+            Some(ActiveSessionMessage::BadMessage { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_local_cells_requests_do_not_affect_session() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut builder = SessionBuilder::default();
+            builder.hello = HelloMessageWithProtocols::builder(builder.local_peer_id)
+                .protocols(vec![EthVersion::Eth73.into()])
+                .build();
+            builder.status.set_eth_version(EthVersion::Eth73);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let valid = GetCells::from_masks(
+                vec![B256::ZERO, B256::repeat_byte(1)],
+                vec![B128::repeat_byte(1), B128::repeat_byte(2)],
+            )
+            .unwrap();
+            let expected = valid.clone();
+            let reply = Cells {
+                cell_mask: CellMasks::Indexed { masks: vec![], mask_ids: Default::default() },
+                ..Default::default()
+            };
+            let client_reply = reply.clone();
+            let client = tokio::spawn(builder.with_client_stream(
+                listener.local_addr().unwrap(),
+                async move |mut stream| {
+                    let EthMessage::GetCells(request) = stream.next().await.unwrap().unwrap()
+                    else {
+                        panic!("expected the valid cell request")
+                    };
+                    assert_eq!(request.message, expected);
+                    stream
+                        .send(EthMessage::Cells(RequestPair {
+                            request_id: request.request_id,
+                            message: client_reply,
+                        }))
+                        .await
+                        .unwrap();
+                },
+            ));
+            let (incoming, _) = listener.accept().await.unwrap();
+            let mut session = builder.connect_incoming(incoming).await;
+            assert_eq!(session.conn.version(), EthVersion::Eth73);
+            let mut invalid = Vec::new();
+            for ids in [vec![0], vec![0, 2], vec![1, 0], vec![0, 0]] {
+                invalid.push(GetCells {
+                    hashes: valid.hashes.clone(),
+                    cell_mask: CellMasks::Indexed {
+                        masks: vec![B128::repeat_byte(1), B128::repeat_byte(2)],
+                        mask_ids: ids.into(),
+                    },
+                });
+            }
+            invalid
+                .push(GetCells { hashes: vec![B256::ZERO; 2], cell_mask: valid.cell_mask.clone() });
+            invalid.push(GetCells {
+                hashes: valid.hashes.clone(),
+                cell_mask: CellMasks::Indexed {
+                    masks: vec![B128::ZERO; 2],
+                    mask_ids: vec![0, 1].into(),
+                },
+            });
+            invalid.push(GetCells {
+                hashes: vec![],
+                cell_mask: CellMasks::Indexed { masks: vec![], mask_ids: Default::default() },
+            });
+            invalid.push(GetCells {
+                hashes: valid.hashes.clone(),
+                cell_mask: CellMasks::Indexed {
+                    masks: vec![B128::ZERO],
+                    mask_ids: vec![0, 0].into(),
+                },
+            });
+            for request in invalid {
+                let (response, rx) = oneshot::channel();
+                let deadline = session.request_deadline();
+                session.on_internal_peer_request(
+                    PeerRequest::GetCells { request, response },
+                    deadline,
+                );
+                assert_eq!(rx.await.unwrap(), Err(RequestError::InvalidRequest));
+                assert!(session.inflight_requests.is_empty());
+                assert!(session.queued_outgoing.is_empty());
+                assert_eq!(session.next_id, 0);
+                assert!(!session.is_disconnecting());
+            }
+            assert!(futures::FutureExt::now_or_never(builder.active_session_rx.next()).is_none());
+            let (response, rx) = oneshot::channel();
+            let deadline = session.request_deadline();
+            session.on_internal_peer_request(
+                PeerRequest::GetCells { request: valid, response },
+                deadline,
+            );
+            assert_eq!(session.next_id, 1);
+            let session_task = tokio::spawn(session);
+            assert_eq!(rx.await.unwrap(), Ok(reply));
+            client.await.unwrap();
+            session_task.await.unwrap();
+        })
+        .await
+        .expect("cell request rejection and subsequent round trip timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eth72_shared_cells_response_enforces_blob_limit() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut builder = SessionBuilder::default();
+            builder.hello = HelloMessageWithProtocols::builder(builder.local_peer_id)
+                .protocols(vec![EthVersion::Eth72.into()])
+                .build();
+            let (mut session, _peer) = builder.connect_idle_peer().await;
+            assert_eq!(session.conn.version(), EthVersion::Eth72);
+
+            let request = GetCells {
+                hashes: vec![B256::repeat_byte(1)],
+                cell_mask: CellMasks::Shared(B128::from(1u128.to_le_bytes())),
+            };
+            let limit = MAX_BLOBS_PER_TX_FUSAKA as usize;
+            for (count, expected) in
+                [(limit, Ok(limit)), (limit + 1, Err(RequestError::BadResponse))]
+            {
+                let (response, rx) = oneshot::channel();
+                let deadline = session.request_deadline();
+                session.on_internal_peer_request(
+                    PeerRequest::GetCells { request: request.clone(), response },
+                    deadline,
+                );
+                let request_id = *session.inflight_requests.keys().next().unwrap();
+                let outcome = session.on_incoming_message(EthMessage::Cells(RequestPair {
+                    request_id,
+                    message: Cells {
+                        hashes: request.hashes.clone(),
+                        cells: vec![vec![Cell::ZERO; count]],
+                        cell_mask: request.cell_mask.clone(),
+                    },
+                }));
+                assert!(matches!(outcome, OnIncomingMessageOutcome::Ok));
+                assert!(session.inflight_requests.is_empty());
+                assert_eq!(rx.await.unwrap().map(|reply| reply.cells[0].len()), expected);
+
+                let event = futures::FutureExt::now_or_never(builder.active_session_rx.next());
+                if expected.is_ok() {
+                    assert!(event.is_none());
+                } else {
+                    assert!(matches!(
+                        event,
+                        Some(Some(ActiveSessionMessage::BadMessage { peer_id }))
+                            if peer_id == session.remote_peer_id
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("eth/72 shared Cells response test timed out");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1944,6 +2290,44 @@ mod tests {
     }
 
     #[test]
+    fn eth72_coalescing_preserves_cell_masks() {
+        let masks =
+            [None, Some(B128::repeat_byte(0xff)), Some(B128::from(1u128)), Some(B128::from(2u128))];
+        for existing_mask in masks {
+            for incoming_mask in masks {
+                let announcement = |mask: Option<B128>, byte| NewPooledTransactionHashes72 {
+                    types: vec![if mask.is_some() { 3 } else { 2 }],
+                    sizes: vec![100],
+                    hashes: vec![B256::repeat_byte(byte)],
+                    cell_mask: mask,
+                };
+                let existing = announcement(existing_mask, 1);
+                let incoming = announcement(incoming_mask, 2);
+                let mut message: OutgoingMessage<EthNetworkPrimitives> =
+                    EthMessage::NewPooledTransactionHashes72(existing.clone()).into();
+
+                let remainder = message.try_merge_hashes(incoming.clone().into());
+
+                let OutgoingMessage::Eth(EthMessage::NewPooledTransactionHashes72(merged)) =
+                    message
+                else {
+                    panic!("expected eth72 announcement");
+                };
+                if existing_mask == incoming_mask {
+                    assert!(remainder.is_none());
+                    assert_eq!(merged.cell_mask, existing_mask);
+                    assert_eq!(merged.hashes, vec![B256::repeat_byte(1), B256::repeat_byte(2)]);
+                    assert_eq!(merged.types, [existing.types, incoming.types].concat());
+                    assert_eq!(merged.sizes, vec![100, 100]);
+                } else {
+                    assert_eq!(remainder, Some(incoming.into()));
+                    assert_eq!(merged, existing);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn eth72_pooled_hashes_count_broadcast_items() {
         let hashes =
             vec![alloy_primitives::B256::repeat_byte(1), alloy_primitives::B256::repeat_byte(2)];
@@ -1983,7 +2367,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
 
         let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
-            let _ = tokio::time::timeout(Duration::from_secs(5), client_stream.next()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), client_stream.next()).await;
             client_stream.into_inner().disconnect(DisconnectReason::UselessPeer).await.unwrap();
         });
 
@@ -2057,6 +2441,75 @@ mod tests {
             } => {}
             _ => unreachable!(),
         }
+    }
+
+    #[tokio::test]
+    async fn keepalive_timeout_drives_disconnect_in_same_poll() {
+        let mut builder = SessionBuilder::default();
+        let (mut session, _client_stream) = builder.connect_idle_peer().await;
+        tokio::time::pause();
+
+        let drive_session = poll_fn(|cx| {
+            let result = Pin::new(&mut session).poll(cx);
+            if result.is_pending() && session.is_disconnecting() {
+                assert!(session.disconnect_deadline.is_some(), "missing disconnect deadline");
+            }
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(120), drive_session)
+            .await
+            .expect("keepalive disconnect did not complete");
+        assert!(session.is_disconnecting());
+    }
+
+    // This tests that a disconnect completes even if the remote keeps the connection open but
+    // stops reading, so the disconnect message can never be flushed.
+    #[tokio::test]
+    async fn test_disconnect_completes_when_remote_stops_reading() {
+        let mut builder = SessionBuilder::default();
+        let (mut session, _client_stream) = builder.connect_idle_peer().await;
+        let commands = builder.to_sessions.pop().unwrap();
+
+        // Queue large, incompressible broadcasts until the socket stops draining and messages
+        // stay queued in the session.
+        let mut stalled_rounds = 0;
+        while stalled_rounds < 50 {
+            let hashes = (0..4096)
+                .map(|number| BlockHashNumber {
+                    hash: B256::from(rand::random::<[u8; 32]>()),
+                    number,
+                })
+                .collect();
+            commands
+                .try_send(SessionCommand::Message(PeerMessage::NewBlockHashes(NewBlockHashes(
+                    hashes,
+                ))))
+                .unwrap();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1),
+                poll_fn(|cx| Pin::new(&mut session).poll(cx)),
+            )
+            .await;
+            if session.queued_outgoing.is_empty() {
+                stalled_rounds = 0;
+            } else {
+                stalled_rounds += 1;
+            }
+        }
+
+        // Pause the clock so the disconnect deadline elapses without waiting in real time.
+        tokio::time::pause();
+        commands.try_send(SessionCommand::Disconnect { reason: None }).unwrap();
+        tokio::time::timeout(DISCONNECT_TIMEOUT * 2, poll_fn(|cx| Pin::new(&mut session).poll(cx)))
+            .await
+            .expect("session did not terminate after a disconnect command");
+
+        let msg = futures::FutureExt::now_or_never(builder.active_session_rx.next()).flatten();
+        assert!(
+            matches!(msg, Some(ActiveSessionMessage::Disconnected { .. })),
+            "expected a disconnected message, got {msg:?}"
+        );
+        assert!(futures::FutureExt::now_or_never(builder.active_session_rx.next()).is_none());
     }
 
     #[test]

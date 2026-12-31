@@ -7,10 +7,7 @@ use alloy_evm::{
     FromTxWithEncoded, IntoTxEnv, TransactionEnvMut,
 };
 use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
-use alloy_rpc_types_eth::TransactionRequest;
 use reth_ethereum_primitives::TransactionSigned;
-use reth_evm::{ConfigureEvm, EvmEnvFor, EvmFactoryFor};
-use reth_rpc_convert::{transaction::TxEnvConverter, EthTxEnvError, TryIntoTxEnv};
 use reth_telos_rpc_engine_api::structs::TelosExecutionMetadataV3;
 use revm::{
     context::{BlockEnv, CfgEnv, Context, DBErrorMarker, FrameStack, TxEnv},
@@ -217,33 +214,6 @@ impl FromRecoveredTx<TransactionSigned> for TelosTxEnv {
 impl FromTxWithEncoded<TransactionSigned> for TelosTxEnv {
     fn from_encoded_tx(tx: &TransactionSigned, sender: Address, encoded: Bytes) -> Self {
         Self::new(TxEnv::from_encoded_tx(tx, sender, encoded))
-    }
-}
-
-/// Converts Ethereum RPC requests into the transaction environment used by Telos execution.
-///
-/// RPC requests do not carry authenticated native execution metadata. The standard request fields
-/// are preserved and the context remains absent; callers that need historical Telos semantics must
-/// attach context obtained from the block-bound native execution sidecar.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TelosTxEnvConverter;
-
-impl<EvmConfig> TxEnvConverter<TransactionRequest, EvmConfig> for TelosTxEnvConverter
-where
-    EvmConfig: ConfigureEvm,
-    EvmFactoryFor<EvmConfig>: EvmFactory<Tx = TelosTxEnv, Spec = SpecId, BlockEnv = BlockEnv>,
-{
-    type Error = EthTxEnvError;
-
-    fn convert_tx_env(
-        &self,
-        request: TransactionRequest,
-        evm_env: &EvmEnvFor<EvmConfig>,
-    ) -> Result<TelosTxEnv, Self::Error> {
-        let inner = <TransactionRequest as TryIntoTxEnv<TxEnv, SpecId, BlockEnv>>::try_into_tx_env(
-            request, evm_env,
-        )?;
-        Ok(TelosTxEnv::new(inner))
     }
 }
 

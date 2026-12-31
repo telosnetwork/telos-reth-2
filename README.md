@@ -8,8 +8,8 @@
 
 ![](./assets/reth-2.png)
 
-This repository preserves upstream history and starts from Reth `v2.4.1` commit
-`8eb210175687c9f0c889a3b6795c16781d830e3a`. Telos-specific behavior is isolated in dedicated
+This repository preserves upstream history and tracks Reth `v2.12.1` commit
+`749867fecaafa39bdc1b176976df0cee2c8f8f37`. Telos-specific behavior is isolated in dedicated
 crates and narrow extension points so upstream security and durability fixes can be adopted
 quickly.
 
@@ -17,17 +17,14 @@ quickly.
 > repository checks plus companion-client contract tests, restart and reorg tests, testnet soak,
 > shadow-mainnet parity, and a verified rollback snapshot. See the
 > [Telos architecture and launch gates](./docs/telos/architecture.md) and the
-> [compatibility matrix](./docs/telos/compatibility.md). An exact-build qualification candidate
-> opens canonical Telos startup so its isolated, focused-test-covered
-> [Telos revm 41 execution port](./docs/telos/execution-compatibility.md) can complete checkpoint
-> bootstrap, live companion ingestion, restart/reorg, and finalized-RPC parity qualification. An
-> open capability gate is not production approval: promotion still requires the signed release
-> record and reviewed live evidence. Historical replay and diagnostic RPC remain behind a separate
-> closed gate.
+> [compatibility matrix](./docs/telos/compatibility.md). The canonical startup gate is closed on
+> this upgrade branch pending qualification of the
+> [Telos execution adapter](./docs/telos/execution-compatibility.md). Historical replay and
+> diagnostic RPC have a separate closed gate.
 
 ## Build the Telos binary
 
-The minimum supported Rust version is 1.95. Nightly Rust is also required for the repository's
+The minimum supported Rust version is 1.100. Nightly Rust is also required for the repository's
 format and lint checks.
 
 ```sh
@@ -60,7 +57,7 @@ Reth (short for Rust Ethereum, [pronunciation](https://x.com/kelvinfichter/statu
 ## Goals
 
 1. **Modularity**: Every component is built to be used as a library: well-tested, documented and benchmarked. Import crates, mix and match, and innovate on top of them. Learn more about the project's components [here](./docs/repo/layout.md).
-2. **Performance**: Built with Rust, [Alloy](https://github.com/alloy-rs/alloy/), [revm](https://github.com/bluealloy/revm/), and [Foundry](https://github.com/foundry-rs/foundry/) — battle-tested and optimized for speed. Check the [ethPandaOps Lab Dashboard](https://lab.ethpandaops.io/ethereum/execution/timings) for a third-party comparison against other Ethereum clients.
+2. **Performance**: Built with Rust, [Alloy](https://github.com/alloy-rs/alloy/), evm2, and [Foundry](https://github.com/foundry-rs/foundry/) — battle-tested and optimized for speed. Check the [ethPandaOps Lab Dashboard](https://lab.ethpandaops.io/ethereum/execution/timings) for a third-party comparison against other Ethereum clients.
 Here's what that looks like in practice on Ethereum Mainnet:
 
 ![](./assets/reth-perf.png)
@@ -77,7 +74,6 @@ Reth is production ready, and suitable for usage in mission-critical environment
 - We released **Reth 2.0** in April 2026. See the [release notes](https://github.com/paradigmxyz/reth/releases/tag/v2.0.0) and [blog post](https://www.paradigm.xyz/2026/04/releasing-reth-2-0).
 - We released 1.0 "production-ready" stable Reth in June 2024.
   - Reth completed an audit with [Sigma Prime](https://sigmaprime.io/), the developers of [Lighthouse](https://github.com/sigp/lighthouse), the Rust Consensus Layer implementation. Find it [here](./audit/sigma_prime_audit_v2.pdf).
-  - Revm (the EVM used in Reth) underwent an audit with [Guido Vranken](https://x.com/guidovranken) (#1 [Ethereum Bug Bounty](https://ethereum.org/en/bug-bounty)).
 - We released multiple iterative beta versions, up to [beta.9](https://github.com/paradigmxyz/reth/releases/tag/v0.2.0-beta.9) on Monday June 3, 2024, the last beta release.
 - We released [beta](https://github.com/paradigmxyz/reth/releases/tag/v0.2.0-beta.1) on Monday March 4, 2024, our first breaking change to the database model, providing faster query speed, smaller database footprint, and allowing "history" to be mounted on separate drives.
 - We shipped iterative improvements until the last alpha release on February 28, 2024, [0.1.0-alpha.21](https://github.com/paradigmxyz/reth/releases/tag/v0.1.0-alpha.21).
@@ -119,7 +115,7 @@ When updating this, also update:
 - .github/workflows/lint.yml
 -->
 
-The Minimum Supported Rust Version (MSRV) of this project is 1.95.
+The Minimum Supported Rust Version (MSRV) of this project is 1.100.
 
 See the docs for detailed instructions on how to [build from source](https://reth.rs/installation/source/).
 
@@ -176,6 +172,7 @@ None of this would have been possible without them, so big shoutout to the teams
 - [Geth](https://github.com/ethereum/go-ethereum/): We would like to express our heartfelt gratitude to the go-ethereum team for their outstanding contributions to Ethereum over the years. Their tireless efforts and dedication have helped to shape the Ethereum ecosystem and make it the vibrant and innovative community it is today. Thank you for your hard work and commitment to the project.
 - [Erigon](https://github.com/ledgerwatch/erigon) (fka Turbo-Geth): Erigon pioneered the ["Staged Sync" architecture](https://erigon.substack.com/p/erigon-stage-sync-and-control-flows) that Reth is using, as well as [introduced MDBX](https://github.com/ledgerwatch/erigon/wiki/Choice-of-storage-engine) as the database of choice. We thank Erigon for pushing the state of the art research on the performance limits of Ethereum nodes.
 - [Akula](https://github.com/akula-bft/akula/): Reth uses forks of the Apache versions of Akula's [MDBX Bindings](https://github.com/paradigmxyz/reth/pull/132), [FastRLP](https://github.com/paradigmxyz/reth/pull/63) and [ECIES](https://github.com/paradigmxyz/reth/pull/80). Given that these packages were already released under the Apache License, and they implement standardized solutions, we decided not to reimplement them to iterate faster. We thank the Akula team for their contributions to the Rust Ethereum ecosystem and for publishing these packages.
+- [jsonrpsee](https://github.com/paritytech/jsonrpsee): Reth's JSON-RPC server is a vendored and modified copy of Parity's jsonrpsee in `crates/rpc/jsonrpsee`, distributed under the MIT License with Parity's copyright notice in `crates/rpc/jsonrpsee/LICENSE`. We thank Parity Technologies for building and maintaining it.
 - [GMP](https://gmplib.org/): Reth uses the GNU Multiple Precision Arithmetic Library through the `gmp-mpfr-sys` crate when built with the `gmp` feature. GMP is distributed under LGPL-3.0-or-later or GPL-2.0-or-later, and the corresponding license texts are included in the `LICENSES` directory.
 
 ## Warning

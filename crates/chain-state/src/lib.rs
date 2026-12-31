@@ -14,16 +14,11 @@ pub use execution_stats::ExecutionTimingStats;
 mod in_memory;
 pub use in_memory::*;
 
-mod state_trie_overlay;
-pub use state_trie_overlay::*;
-
 mod preserved_sparse_trie;
 pub use preserved_sparse_trie::*;
 
-mod noop;
-
 mod chain_info;
-pub use chain_info::ChainInfoTracker;
+pub use chain_info::{ChainInfoHeaders, ChainInfoTracker};
 
 mod notifications;
 pub use notifications::{
@@ -32,9 +27,6 @@ pub use notifications::{
     ForkChoiceSubscriptions, PersistedBlockNotifications, PersistedBlockSubscriptions,
     WatchValueStream,
 };
-
-mod memory_overlay;
-pub use memory_overlay::{MemoryOverlayStateProvider, MemoryOverlayStateProviderRef};
 
 #[cfg(any(test, feature = "test-utils"))]
 /// Common test helpers

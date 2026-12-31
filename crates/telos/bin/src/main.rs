@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use reth::{
     cli::{Cli, Commands},
     rpc::builder::RethRpcModule,
-    version::{default_reth_version_metadata, try_init_version_metadata, RethCliVersionConsts},
+    version::{try_init_version_metadata, unknown_version_metadata, RethCliVersionConsts},
 };
 use reth_cli_runner::CliRunner;
 use reth_ethereum_cli::ExtendedCommand;
@@ -36,7 +36,7 @@ use std::{borrow::Cow, io::Write};
 use tracing::info;
 
 const MISSING_TELOS_EXECUTION_BACKEND: &str =
-    "Telos execution is disabled in this release candidate: the revm 41 Telos backend must pass \
+    "Telos execution is disabled in this release candidate: the Telos EVM2 adapter must pass \
 exact-build checkpoint, live-companion, restart/reorg, and finalized-RPC qualification before the \
 production gate is opened";
 
@@ -102,7 +102,7 @@ fn telos_version_metadata(upstream: RethCliVersionConsts) -> RethCliVersionConst
          Build Timestamp: {}\n\
          Build Features: {}\n\
          Build Profile: {}",
-        upstream.cargo_pkg_version,
+        unknown_version_metadata().cargo_pkg_version,
         upstream.vergen_git_sha_long,
         upstream.vergen_build_timestamp,
         upstream.vergen_cargo_features,
@@ -124,7 +124,9 @@ fn telos_version_metadata(upstream: RethCliVersionConsts) -> RethCliVersionConst
 }
 
 fn init_telos_version_metadata() {
-    if try_init_version_metadata(telos_version_metadata(default_reth_version_metadata())).is_err() {
+    if try_init_version_metadata(telos_version_metadata(reth_node_core::reth_version_metadata!()))
+        .is_err()
+    {
         eprintln!("Error: Telos build metadata was already initialized; this is a bug");
         std::process::exit(1);
     }
@@ -252,7 +254,7 @@ fn main() {
                     let mut nonce_module = jsonrpsee::RpcModule::new(());
                     nonce_module.register_async_method(
                         "eth_getTransactionCount",
-                        move |params, _ctx, _ext| {
+                        move |params, _ctx| {
                             let eth_api = eth_api.clone();
                             async move {
                                 let mut params = params.sequence();
@@ -355,9 +357,9 @@ mod tests {
 
     #[test]
     fn binary_metadata_uses_telos_distribution_identity() {
-        let upstream = default_reth_version_metadata();
+        let upstream = reth_node_core::reth_version_metadata!();
         let upstream_extra_data = upstream.extra_data.clone();
-        let upstream_version = upstream.cargo_pkg_version.clone();
+        let upstream_version = unknown_version_metadata().cargo_pkg_version;
         let metadata = telos_version_metadata(upstream);
 
         assert_eq!(metadata.name_client, "Telos Reth");

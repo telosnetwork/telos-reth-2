@@ -7,13 +7,13 @@ use crate::{
         TelosSidecarStore,
     },
 };
-use alloy_consensus::{ReceiptEnvelope, Transaction, TxType};
+use alloy_consensus::{Header, ReceiptEnvelope, Transaction, TxType};
 use alloy_eips::Typed2718;
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::{Block, EthPrimitives};
-use reth_primitives_traits::SealedBlock;
+use reth_primitives_traits::{RecoveredBlock, SealedHeader};
 use reth_rpc_convert::transaction::{ConvertReceiptInput, ReceiptConverter};
 use reth_rpc_eth_types::{receipt::EthReceiptConverter, EthApiError};
 use std::sync::Arc;
@@ -220,7 +220,22 @@ where
     ChainSpec: EthChainSpec + 'static,
 {
     type RpcReceipt = TransactionReceipt<ReceiptEnvelope<Log>>;
+    type RpcLog = Log;
     type Error = EthApiError;
+
+    fn convert_log(
+        &self,
+        log: Log,
+        receipt: &reth_ethereum_primitives::Receipt,
+        header: &SealedHeader<Header>,
+    ) -> Result<Log, Self::Error> {
+        <EthReceiptConverter<ChainSpec> as ReceiptConverter<EthPrimitives>>::convert_log(
+            &self.inner,
+            log,
+            receipt,
+            header,
+        )
+    }
 
     fn convert_receipts(
         &self,
@@ -232,7 +247,7 @@ where
     fn convert_receipts_with_block(
         &self,
         inputs: Vec<ConvertReceiptInput<'_, EthPrimitives>>,
-        block: &SealedBlock<Block>,
+        block: &RecoveredBlock<Block>,
     ) -> Result<Vec<Self::RpcReceipt>, Self::Error> {
         self.convert_bound(
             inputs,

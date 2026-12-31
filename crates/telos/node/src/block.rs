@@ -2,28 +2,30 @@
 
 use crate::{
     engine::recover_telos_sender,
-    execution::{TelosBlockExecutionSchedule, TelosEvmFactory, TelosTxEnv},
+    evm::TelosEvmConfig,
+    evm2_adapter::{legacy_env, TelosEvmTypes, TelosExecutorFactory},
+    execution::TelosBlockExecutionSchedule,
     sidecar::TelosExecutionSidecar,
 };
-use alloy_consensus::transaction::Recovered;
-use alloy_evm::{
-    block::{
-        BlockExecutionError, BlockExecutionResult, BlockExecutor, BlockExecutorFactory,
-        ExecutableTx, GasOutput, StateDB,
-    },
-    eth::{
-        receipt_builder::ReceiptBuilder, spec::EthExecutorSpec, EthBlockExecutionCtx,
-        EthBlockExecutor, EthBlockExecutorFactory,
-    },
-    Evm, EvmFactory, RecoveredTx,
-};
+use alloy_consensus::{transaction::Recovered, Header};
+use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
 use alloy_primitives::{Address, B256};
-use reth_chainspec::{EthereumHardfork, EthereumHardforks, ForkCondition};
+use evm2::{
+    block::ethereum::EthBlockRules,
+    evm::{Bal, DynDatabase, PendingState},
+    Evm,
+};
+use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
-use reth_evm::execute::{BlockAssembler, BlockAssemblerInput};
-use reth_evm_ethereum::RethReceiptBuilder;
-use reth_telos_rpc_engine_api::compare::prepare_created_account;
-use revm::Inspector;
+use reth_evm::{
+    BlockAssembler, BlockAssemblerInput, BlockExecutionError, BlockExecutionOutput, BlockExecutor,
+    BlockExecutorFactory, BundleState, ExecutorTx, GasOutput, RecoveredTx, StateUpdate,
+};
+use reth_evm_ethereum::{
+    EthBlockExecutionCtx, EthBlockExecutor, EthBlockExecutorFactory, EthEvmEnv, RethReceiptBuilder,
+};
+use reth_execution_types::BlockExecutionResult;
+use reth_telos_rpc_engine_api::{compare::reconcile_evm2_state_diffs, convert_receipts};
 use std::sync::Arc;
 
 /// Block execution context bound to a durable, validated native sidecar.
@@ -40,98 +42,152 @@ pub struct TelosBlockExecutionCtx<'a> {
 /// Factory for Telos-aware block executors.
 #[derive(Clone, Debug)]
 pub struct TelosBlockExecutorFactory<C> {
-    inner: EthBlockExecutorFactory<RethReceiptBuilder, TelosBlockExecutorSpec<C>, TelosEvmFactory>,
+    inner: EthBlockExecutorFactory<RethReceiptBuilder, C, TelosExecutorFactory>,
 }
 
 impl<C> TelosBlockExecutorFactory<C> {
     /// Creates a factory for the given chain specification.
     pub fn new(chain_spec: Arc<C>) -> Self {
         Self {
-            inner: EthBlockExecutorFactory::new(
-                RethReceiptBuilder::default(),
-                TelosBlockExecutorSpec::new(chain_spec),
-                TelosEvmFactory,
-            ),
+            inner: EthBlockExecutorFactory::new_with_evm_factory(chain_spec, TelosExecutorFactory),
         }
     }
 }
 
 impl<C> BlockExecutorFactory for TelosBlockExecutorFactory<C>
 where
-    C: EthExecutorSpec + 'static,
+    C: EthChainSpec<Header = Header> + EthereumHardforks + Hardforks + 'static,
 {
-    type EvmFactory = TelosEvmFactory;
-    type TxExecutionResult = <EthBlockExecutorFactory<
-        RethReceiptBuilder,
-        TelosBlockExecutorSpec<C>,
-        TelosEvmFactory,
-    > as BlockExecutorFactory>::TxExecutionResult;
-    type ExecutionCtx<'a> = TelosBlockExecutionCtx<'a>;
+    type EvmFactory = TelosExecutorFactory;
+    type EvmTypes = TelosEvmTypes;
     type Transaction = TransactionSigned;
     type Receipt = Receipt;
-    type Executor<'a, DB: StateDB, I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>>> =
-        TelosBlockExecutor<
-            'a,
-            <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
-            &'a TelosBlockExecutorSpec<C>,
-            &'a RethReceiptBuilder,
-        >;
+    type Evm<'a> = Evm<'a, TelosEvmTypes>;
+    type EvmEnv = EthEvmEnv<TelosEvmTypes>;
+    type ExecutionCtx<'a>
+        = TelosBlockExecutionCtx<'a>
+    where
+        Self: 'a;
+    type Executor<'a>
+        = TelosBlockExecutor<'a>
+    where
+        Self: 'a;
 
     fn evm_factory(&self) -> &Self::EvmFactory {
         self.inner.evm_factory()
     }
 
-    fn create_executor<'a, DB, I>(
-        &'a self,
-        evm: <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
-        ctx: Self::ExecutionCtx<'a>,
-    ) -> Self::Executor<'a, DB, I>
+    fn evm_with_env<'a, DB>(&self, db: DB, env: Self::EvmEnv) -> Self::Evm<'a>
     where
-        DB: StateDB,
-        I: Inspector<<Self::EvmFactory as EvmFactory>::Context<DB>>,
+        DB: DynDatabase + 'a,
     {
-        let inner = EthBlockExecutor::new(
+        self.inner.evm_with_env(db, env)
+    }
+
+    fn create_executor<'a>(
+        &'a self,
+        mut evm: Self::Evm<'a>,
+        ctx: Self::ExecutionCtx<'a>,
+    ) -> Self::Executor<'a>
+    where
+        Self: 'a,
+    {
+        let spec = evm.spec_id();
+        let chain_id = evm.version().chain_id;
+        let block = evm.block();
+        let chain_spec = self.inner.chain_spec();
+        let mut rules = EthBlockRules::new(
+            chain_spec.as_ref(),
+            block.number.to::<u64>(),
+            chain_spec.deposit_contract().map(|contract| contract.address),
+        );
+        // Telos has no proof-of-work subsidy. Keep the canonical pre-Paris opcode table.
+        rules.base_block_reward = None;
+        evm.ext_mut().block = u64::try_from(block.basefee)
+            .ok()
+            .and_then(|base_fee| legacy_env(spec, chain_id, block, base_fee));
+        let inner = EthBlockExecutor::new_with_rules(
             evm,
             ctx.ethereum,
-            self.inner.spec(),
-            self.inner.receipt_builder(),
+            rules,
+            RethReceiptBuilder::default(),
         );
         TelosBlockExecutor { inner, schedule: ctx.schedule, sidecar: ctx.sidecar }
     }
 }
 
-/// Executor wrapper that attaches authenticated Telos context before every stored transaction.
+/// Executor wrapper that attaches authenticated Telos context before every transaction.
 #[expect(missing_debug_implementations)]
-pub struct TelosBlockExecutor<'a, EvmT, Spec, R>
-where
-    R: ReceiptBuilder,
-{
-    inner: EthBlockExecutor<'a, EvmT, Spec, R>,
+pub struct TelosBlockExecutor<'a> {
+    inner: EthBlockExecutor<'a, TelosEvmTypes>,
     schedule: Arc<TelosBlockExecutionSchedule>,
     sidecar: Arc<TelosExecutionSidecar>,
 }
 
-impl<'a, EvmT, Spec, R> BlockExecutor for TelosBlockExecutor<'a, EvmT, Spec, R>
-where
-    R: ReceiptBuilder,
-    EvmT: Evm<Tx = TelosTxEnv>,
-    EvmT::DB: StateDB,
-    EthBlockExecutor<'a, EvmT, Spec, R>:
-        BlockExecutor<Transaction = TransactionSigned, Receipt = Receipt, Evm = EvmT>,
-{
+impl<'a> BlockExecutor for TelosBlockExecutor<'a> {
     type Transaction = TransactionSigned;
     type Receipt = Receipt;
-    type Evm = EvmT;
-    type Result = <EthBlockExecutor<'a, EvmT, Spec, R> as BlockExecutor>::Result;
+    type Evm = Evm<'a, TelosEvmTypes>;
+    type TransactionResultWithState =
+        <EthBlockExecutor<'a, TelosEvmTypes> as BlockExecutor>::TransactionResultWithState;
+    type BlockAccessList = Bal;
+
+    fn evm(&self) -> &Self::Evm {
+        self.inner.evm()
+    }
+
+    fn evm_mut(&mut self) -> &mut Self::Evm {
+        self.inner.evm_mut()
+    }
+
+    fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
+        self.inner.set_state_hook(hook)
+    }
+
+    fn convert_block_access_list(_: &BlockAccessList) -> Result<Bal, BlockExecutionError> {
+        Err(BlockExecutionError::msg(
+            "Telos requires sequential execution without an EIP-7928 block access list",
+        ))
+    }
+
+    fn set_block_access_list(&mut self, bal: Arc<Bal>) {
+        self.inner.set_block_access_list(bal);
+    }
+
+    fn set_block_access_index(&mut self, index: BlockAccessIndex) {
+        self.inner.set_block_access_index(index);
+    }
+
+    fn enable_block_access_list_builder(&mut self) {
+        self.inner.enable_block_access_list_builder();
+    }
+
+    fn take_block_access_list(&mut self) -> Option<BlockAccessList> {
+        self.inner.take_block_access_list()
+    }
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
+        if self.inner.evm().ext().block.is_none() {
+            return Err(BlockExecutionError::msg("unsupported Telos legacy block environment"))
+        }
         self.inner.apply_pre_execution_changes()
+    }
+
+    fn into_state(self) -> BundleState {
+        self.inner.into_state()
+    }
+
+    fn validate_transaction_gas_limit(
+        &mut self,
+        gas_limit: u64,
+    ) -> Result<(), BlockExecutionError> {
+        self.inner.validate_transaction_gas_limit(gas_limit)
     }
 
     fn execute_transaction_without_commit(
         &mut self,
-        tx: impl ExecutableTx<Self>,
-    ) -> Result<Self::Result, BlockExecutionError> {
+        tx: impl ExecutorTx<Self>,
+    ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
         let transaction_index = self.inner.receipts().len();
         let transaction_boundary = u64::try_from(transaction_index)
             .map_err(|_| BlockExecutionError::msg("Telos transaction boundary exceeds u64"))?;
@@ -141,49 +197,84 @@ where
             .extra_fields
             .new_addresses_using_create
             .as_ref()
-            .ok_or_else(|| BlockExecutionError::msg("missing new_addresses_using_create"))?
-            .iter()
-            .filter(|(boundary, _)| *boundary == transaction_boundary)
-            .map(|(_, value)| Address::from_word(B256::from(*value)))
-            .collect::<Vec<_>>();
-        for address in creates {
-            prepare_created_account(self.inner.evm_mut().db_mut(), address)
-                .map_err(BlockExecutionError::other)?;
+            .ok_or_else(|| BlockExecutionError::msg("missing new_addresses_using_create"))?;
+        for (_, value) in creates.iter().filter(|(boundary, _)| *boundary == transaction_boundary) {
+            let address = Address::from_word(B256::from(*value));
+            let state = self.inner.evm_mut().state_mut();
+            if state.account_info_untracked(&address).map_err(BlockExecutionError::other)?.is_none()
+            {
+                let mut pending = PendingState::default();
+                pending.insert_account(
+                    address,
+                    None,
+                    Some(evm2::evm::AccountInfo::default().with_nonce(1)),
+                );
+                self.inner.commit_pending_state(&pending);
+            }
         }
 
-        let (mut tx_env, recovered) = tx.into_parts();
+        let (_, recovered) = tx.into_parts();
         let signer = recover_telos_sender(recovered.tx()).map_err(BlockExecutionError::other)?;
-        tx_env.inner.caller = signer;
-        tx_env.context = Some(
-            self.schedule
-                .context_for_transaction(transaction_index)
-                .map_err(BlockExecutionError::other)?,
-        );
-
-        let recovered = Recovered::new_unchecked(recovered.tx(), signer);
-        self.inner.execute_transaction_without_commit((tx_env, recovered))
+        let context = self
+            .schedule
+            .context_for_transaction(transaction_index)
+            .map_err(BlockExecutionError::other)?;
+        self.inner.evm_mut().ext_mut().tx = Some(context);
+        let tx_env = recovered.tx().clone().into();
+        let result = self.inner.execute_transaction_without_commit((
+            Recovered::new_unchecked(tx_env, signer),
+            Recovered::new_unchecked(recovered.tx(), signer),
+        ));
+        self.inner.evm_mut().ext_mut().tx = None;
+        result
     }
 
-    fn commit_transaction(&mut self, output: Self::Result) -> GasOutput {
+    fn commit_transaction(
+        &mut self,
+        output: Self::TransactionResultWithState,
+    ) -> Result<GasOutput, BlockExecutionError> {
         self.inner.commit_transaction(output)
     }
 
-    fn finish(
-        self,
-    ) -> Result<(Self::Evm, BlockExecutionResult<Self::Receipt>), BlockExecutionError> {
-        self.inner.finish()
-    }
-
-    fn evm_mut(&mut self) -> &mut Self::Evm {
-        self.inner.evm_mut()
-    }
-
-    fn evm(&self) -> &Self::Evm {
-        self.inner.evm()
-    }
-
-    fn receipts(&self) -> &[Self::Receipt] {
+    fn receipts(&self) -> &[Receipt] {
         self.inner.receipts()
+    }
+
+    fn finish_with_block_access_list(
+        mut self,
+    ) -> Result<(BlockExecutionOutput<Receipt>, Option<BlockAccessList>), BlockExecutionError> {
+        let post = self.inner.inner.apply_post_execution_changes(0)?;
+        let result = BlockExecutionResult {
+            receipts: std::mem::take(&mut self.inner.inner.receipts),
+            gas_used: post.gas_used,
+            blob_gas_used: post.blob_gas_used,
+            requests: post.requests,
+        };
+        let envelope = self.sidecar.envelope();
+        let fields = &envelope.extra_fields;
+        let expected = fields
+            .receipts
+            .as_deref()
+            .ok_or_else(|| BlockExecutionError::msg("missing validated receipts"))?;
+        let expected = convert_receipts(expected).map_err(BlockExecutionError::other)?;
+        TelosEvmConfig::<reth_chainspec::ChainSpec>::validate_execution_result(
+            envelope.block_hash,
+            envelope.gas_used,
+            &expected,
+            &result,
+        )
+        .map_err(BlockExecutionError::other)?;
+        let bundle = self.inner.block_state().clone().into_bundle();
+        let pending = reconcile_evm2_state_diffs(self.inner.evm_mut().state_mut(), &bundle, fields)
+            .map_err(BlockExecutionError::other)?;
+        let state = if pending.is_empty() {
+            bundle
+        } else {
+            self.inner.commit_pending_state(&pending);
+            self.inner.into_state()
+        };
+
+        Ok((BlockExecutionOutput::new(result, state), None))
     }
 }
 
@@ -204,75 +295,5 @@ where
         Err(BlockExecutionError::msg(
             "Telos payload building is disabled; blocks require authenticated native sidecars",
         ))
-    }
-}
-
-/// Executor-only chain specification that suppresses Ethereum proof-of-work block rewards.
-///
-/// Telos does not have an Ethereum merge fork, so its canonical chain specification must retain
-/// the pre-Paris EVM rules. The stock Ethereum block executor also uses the Paris activation to
-/// decide whether to award a proof-of-work block subsidy. Treating Paris as active only inside the
-/// block executor disables that non-Telos state transition without changing the EVM environment,
-/// header validation, or advertised fork schedule.
-#[derive(Clone, Debug)]
-pub struct TelosBlockExecutorSpec<C> {
-    inner: Arc<C>,
-}
-
-impl<C> TelosBlockExecutorSpec<C> {
-    const fn new(inner: Arc<C>) -> Self {
-        Self { inner }
-    }
-}
-
-impl<C> EthereumHardforks for TelosBlockExecutorSpec<C>
-where
-    C: EthereumHardforks,
-{
-    fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
-        if fork == EthereumHardfork::Paris {
-            ForkCondition::ZERO_BLOCK
-        } else {
-            self.inner.ethereum_fork_activation(fork)
-        }
-    }
-}
-
-impl<C> EthExecutorSpec for TelosBlockExecutorSpec<C>
-where
-    C: EthExecutorSpec,
-{
-    fn deposit_contract_address(&self) -> Option<Address> {
-        self.inner.deposit_contract_address()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chainspec::TELOS_MAINNET;
-    use alloy_consensus::{constants::ETH_TO_WEI, Header};
-    use alloy_evm::block::state_changes::post_block_balance_increments;
-    use alloy_primitives::U256;
-    use revm::context::BlockEnv;
-
-    #[test]
-    fn telos_block_executor_does_not_award_ethereum_pow_subsidy() {
-        let beneficiary = Address::ZERO;
-        let block_number = 479_294_329;
-        let block =
-            BlockEnv { number: U256::from(block_number), beneficiary, ..Default::default() };
-
-        let stock_increments =
-            post_block_balance_increments(TELOS_MAINNET.as_ref(), &block, &[] as &[Header], None);
-        assert_eq!(stock_increments.get(&beneficiary), Some(&(2 * ETH_TO_WEI)));
-
-        let spec = TelosBlockExecutorSpec::new(TELOS_MAINNET.clone());
-        let telos_increments = post_block_balance_increments(&spec, &block, &[] as &[Header], None);
-        assert!(telos_increments.is_empty());
-        assert_eq!(
-            spec.ethereum_fork_activation(EthereumHardfork::Berlin),
-            TELOS_MAINNET.ethereum_fork_activation(EthereumHardfork::Berlin)
-        );
     }
 }

@@ -4,7 +4,6 @@ use crate::{
     args::TelosArgs,
     engine::TelosEngineValidatorBuilder,
     evm::TelosExecutorBuilder,
-    execution::TelosTxEnvConverter,
     receipt::TelosReceiptConverter,
     rpc::TelosEngineApiBuilder,
     sidecar::{
@@ -20,7 +19,7 @@ use reth_engine_local::LocalPayloadAttributesBuilder;
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_engine_primitives::{EthBuiltPayload, EthPayloadAttributes};
 use reth_ethereum_primitives::EthPrimitives;
-use reth_evm::{eth::spec::EthExecutorSpec, ConfigureEvm};
+use reth_evm::ConfigureEvm;
 use reth_network::EthNetworkPrimitives;
 use reth_node_api::{FullNodeComponents, HeaderTy, PayloadAttributesBuilder, PrimitivesTy};
 use reth_node_builder::{
@@ -28,7 +27,7 @@ use reth_node_builder::{
         BasicPayloadServiceBuilder, ComponentsBuilder, ConsensusBuilder, NoopNetworkBuilder,
     },
     node::{FullNodeTypes, NodeTypes},
-    rpc::{EthApiBuilder, EthApiCtx, Identity, RpcAddOns},
+    rpc::{EthApiBuilder, EthApiCtx, Identity, RpcAddOns, RpcNodeCoreFor},
     BuilderContext, DebugNode, Node, NodeAdapter,
 };
 use reth_node_ethereum::node::{EthereumPayloadBuilder, EthereumPoolBuilder};
@@ -95,7 +94,9 @@ impl TelosNode {
     where
         N: FullNodeTypes<
             Types: NodeTypes<
-                ChainSpec: Hardforks + EthereumHardforks + EthExecutorSpec,
+                ChainSpec: Hardforks
+                               + EthereumHardforks
+                               + EthChainSpec<Header = alloy_consensus::Header>,
                 Primitives = EthPrimitives,
             >,
         >,
@@ -158,10 +159,9 @@ type TelosRpcConverterFor<N> = RpcConverter<
     (),
     (),
     (),
-    TelosTxEnvConverter,
 >;
 
-type TelosEthApiFor<N> = EthApi<N, TelosRpcConverterFor<N>>;
+type TelosEthApiFor<N> = EthApi<RpcNodeCoreFor<N>, TelosRpcConverterFor<N>>;
 
 /// Builds the Ethereum-compatible RPC surface with Telos' transaction environment converter.
 #[derive(Debug, Default)]
@@ -210,8 +210,7 @@ where
             chain_spec,
             sidecar_store,
             execution_anchor,
-        ))
-        .with_tx_env_converter(TelosTxEnvConverter);
+        ));
         Ok(ctx.eth_api_builder().with_rpc_converter(converter).build())
     }
 }

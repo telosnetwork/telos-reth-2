@@ -2,15 +2,16 @@
 
 ## Current qualification gate
 
-The Telos EVM semantics are ported to the revm 41 interfaces used by upstream Reth 2.4.1. The port
-is isolated in the Telos transaction environment, handler, instruction table, frame, block
-executor, receipt converter, and EVM factory, and focused tests exercise the known legacy behavior.
-`TELOS_REVM_EXECUTION_READY` is true only in an exact qualification candidate or an approved
-release so chain IDs 40 and 41 can perform canonical execution. That capability bit is not
-production approval: a build becomes eligible only when its signed release record identifies the
-exact artifacts and attaches reviewed checkpoint, companion, restart/reorg, and finalized-RPC
-evidence. A separate `TELOS_RPC_REPLAY_READY` gate remains false for historical replay and
-diagnostic RPC.
+Reth 2.12.1 uses EVM2 for block execution, state accumulation, and storage integration.
+The Telos executor uses the authenticated sidecar to select the transaction context and runs the
+Telos opcode, fee, and frame rules in revm 43. It validates receipts, gas use, and state changes
+against the sidecar before returning a block result. The adapter accepts the pre-Paris
+environments used by the Telos chain specifications and legacy transaction envelopes.
+
+The `TELOS_REVM_EXECUTION_READY` and `TELOS_RPC_REPLAY_READY` gates are closed on this migration
+branch. The RPC allowlist also excludes `eth_call` and `eth_estimateGas` until the adapter can bind
+simulations to authenticated historical context. An exact build must pass the replay and
+operational qualification below before production promotion.
 
 The production Telos Reth 1.x line used `telosnetwork/telos-revm` branch `telos-main` at
 `1706d6bea3f2771e4603e827994038a8786d1256` (revm 14). Its newest development branch is based on
@@ -24,7 +25,7 @@ legacy revm or compare runtime outputs. It is therefore neither production prove
 differential test oracle. Passing the focused port tests proves the behavior of this implementation,
 not parity with production history. An approved release record must include evidence from an
 immutable oracle built from the production commit above that matches transaction, receipt, gas,
-log, and complete state outputs against the exact revm-41 candidate.
+log, and complete state outputs against the exact upgrade candidate.
 
 The removed v2 experiment used standard revm and compensated by skipping execution checks and
 trusting a filesystem state-diff side channel. That design is not carried forward: it could accept
@@ -95,9 +96,9 @@ metadata; the ambiguous legacy scalar fields remain rejected. Opening canonical 
 exact qualification candidate makes the live checks possible without treating an unqualified build
 as a production-approved client.
 
-revm 41's public transaction, handler, instruction-table, frame, and EVM-factory extension points
+The revm backend's public transaction, handler, instruction-table, frame, and EVM-factory extension points
 keep these semantics isolated in Telos crates without a full revm fork. The Telos node disables
-revmc JIT; enabling it requires a separate implementation proven to apply the same handler and
+EVM2 JIT; enabling it requires a separate implementation proven to apply the same handler and
 opcode rules.
 
 ## Exit criteria
@@ -106,7 +107,7 @@ An isolated, loopback-only qualification candidate may enable `TELOS_REVM_EXECUT
 live checks can run. Do not tag or deploy that candidate as production until the resulting evidence
 is reviewed and attached to its signed release record. Production promotion requires:
 
-1. an immutable signed build of the isolated revm 41 implementation and exact companion pair;
+1. an immutable signed build of the Telos EVM2 adapter and exact companion pair;
 2. differential outputs from the pinned Telos Reth 1.x/revm implementation for the semantics above,
    not only source-diff inventory and self-consistent constants;
 3. replay across every historical gas-price and revision transition in the agreed mainnet and
@@ -118,7 +119,6 @@ is reviewed and attached to its signed release record. Production promotion requ
 6. an independent security and consensus-correctness review plus the operational promotion evidence
    required by the compatibility matrix.
 
-Until that evidence exists, the port is an implemented and tested release candidate, not a
-production-approved Telos execution client. Qualifying canonical forward execution does not by
+Production approval requires this evidence. Qualifying canonical forward execution does not by
 itself open `TELOS_RPC_REPLAY_READY`; replay, `debug`, `trace`, and `ots` remain disabled until their
 own historical parity evidence is complete.

@@ -13,7 +13,7 @@ on:
 permissions: {}
 
 env:
-  RETH_DOCS_TOOLCHAIN: nightly-2026-07-17
+  RUST_NIGHTLY: nightly-2026-12-31
 
 jobs:
   build:
@@ -32,7 +32,7 @@ jobs:
       - name: Install bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: v1.3.8
+          bun-version: v1.4.4
 
       - name: Install Playwright browsers
         # Required for rehype-mermaid to render Mermaid diagrams during build
@@ -44,7 +44,7 @@ jobs:
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master (2026-07-20)
         with:
-          toolchain: ${{ env.RETH_DOCS_TOOLCHAIN }}
+          toolchain: ${{ env.RUST_NIGHTLY }}
 
       - name: Build docs
         run: cd docs/vocs && bash scripts/build-cargo-docs.sh

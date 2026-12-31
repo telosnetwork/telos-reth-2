@@ -1,14 +1,20 @@
-//! Implements the `GetPooledTransactions` and `PooledTransactions` message types.
+//! Implements the `GetPooledTransactions` and `PooledTransactions` message types, including the
+//! eth/72 check for responses without blobs, and the eth/72 `GetCells` and `Cells` message types.
 
-use crate::broadcast::decode_list_with_memory_budget;
+use crate::broadcast::{decode_list_with_memory_budget, decode_list_with_memory_budget_by};
 use alloc::vec::Vec;
-use alloy_consensus::transaction::{PooledTransaction, TxHashRef};
-use alloy_eips::eip7594::Cell;
-use alloy_primitives::{B128, B256};
-use alloy_rlp::{Decodable, RlpDecodable, RlpDecodableWrapper, RlpEncodable, RlpEncodableWrapper};
+use alloy_consensus::{
+    constants::EIP4844_TX_TYPE_ID,
+    transaction::{PooledTransaction, TxHashRef},
+};
+use alloy_eips::eip7594::EIP_7594_WRAPPER_VERSION;
+use alloy_primitives::B256;
+use alloy_rlp::{Decodable, Header, RlpDecodableWrapper, RlpEncodableWrapper, EMPTY_LIST_CODE};
 use derive_more::{Constructor, Deref, IntoIterator};
 use reth_codecs_derive::add_arbitrary_tests;
 use reth_primitives_traits::InMemorySize;
+
+pub use crate::cells::{Cells, GetCells};
 
 /// A list of transaction hashes that the peer would like transaction bodies for.
 #[derive(
@@ -80,6 +86,28 @@ impl<T: Decodable + InMemorySize> PooledTransactions<T> {
     ) -> alloy_rlp::Result<Self> {
         decode_list_with_memory_budget(buf, memory_budget).map(Self)
     }
+
+    /// Decodes an eth/72 response like [`Self::decode_with_memory_budget`].
+    ///
+    /// eth/72 peers fetch blobs with `GetCells`, so type 3 transactions must carry an EIP-7594
+    /// sidecar with an empty blob list, see [EIP-8070]. Returns an error for any other type 3
+    /// transaction.
+    ///
+    /// [EIP-8070]: https://eips.ethereum.org/EIPS/eip-8070
+    pub fn decode_eth72_with_memory_budget(
+        buf: &mut &[u8],
+        memory_budget: usize,
+    ) -> alloy_rlp::Result<Self> {
+        decode_list_with_memory_budget_by(buf, memory_budget, |buf| {
+            if !is_eth72_pooled_transaction(buf)? {
+                return Err(alloy_rlp::Error::Custom(
+                    "expected a blobless eth/72 pooled transaction",
+                ))
+            }
+            T::decode(buf)
+        })
+        .map(Self)
+    }
 }
 
 impl<T: TxHashRef> PooledTransactions<T> {
@@ -112,47 +140,37 @@ impl<T> Default for PooledTransactions<T> {
     }
 }
 
-/// A list of transaction hashes and the cell indices requested for each transaction.
+/// Returns whether the network encoding of a pooled transaction fits eth/72.
 ///
-/// See [EIP-8070]: Sparse Blobpool
-///
-/// [EIP-8070]: https://eips.ethereum.org/EIPS/eip-8070
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct GetCells {
-    /// Transaction hashes to request cells for.
-    pub hashes: Vec<B256>,
-    /// Requested cell indices, encoded with the same syntax as the `cell_mask` in
-    /// `NewPooledTransactionHashes`.
-    pub cell_mask: B128,
-}
-
-impl InMemorySize for GetCells {
-    fn size(&self) -> usize {
-        self.hashes.len() * core::mem::size_of::<B256>() + core::mem::size_of::<B128>()
+/// Type 3 transactions are `type || rlp([tx_payload_body, wrapper_version, blobs, commitments,
+/// cell_proofs])`, so the EIP-7594 wrapper version and an empty blob list must follow the
+/// transaction body. Other transaction types always fit.
+fn is_eth72_pooled_transaction(mut buf: &[u8]) -> alloy_rlp::Result<bool> {
+    let envelope = Header::decode(&mut buf)?;
+    if envelope.list || buf.first() != Some(&EIP4844_TX_TYPE_ID) {
+        return Ok(true)
     }
-}
-
-/// The response to [`GetCells`], containing requested cells for each transaction hash.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Cells {
-    /// Transaction hashes corresponding to the returned cell lists.
-    pub hashes: Vec<B256>,
-    /// Requested cells for each transaction hash.
-    pub cells: Vec<Vec<Cell>>,
-    /// Cell indices included in each cell list.
-    pub cell_mask: B128,
+    let mut fields = Header::decode_bytes(&mut &buf[1..], true)?;
+    // Skip the transaction body.
+    Header::decode_bytes(&mut fields, true)?;
+    Ok(fields.starts_with(&[EIP_7594_WRAPPER_VERSION, EMPTY_LIST_CODE]))
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{message::RequestPair, GetPooledTransactions, PooledTransactions};
-    use alloy_consensus::{transaction::PooledTransaction, TxEip1559, TxLegacy};
-    use alloy_primitives::{hex, Signature, TxKind, U256};
+    use alloy_consensus::{
+        transaction::PooledTransaction, SignableTransaction, TxEip1559, TxEip4844,
+        TxEip4844WithSidecar, TxLegacy,
+    };
+    use alloy_eips::{
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48},
+        eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
+    };
+    use alloy_primitives::{address, b256, hex, Address, Signature, TxKind, B256, U256};
     use alloy_rlp::{Decodable, Encodable};
     use reth_chainspec::MIN_TRANSACTION_GAS;
-    use reth_ethereum_primitives::{Transaction, TransactionSigned};
+    use reth_ethereum_primitives::{PooledTransactionVariant, Transaction, TransactionSigned};
     use std::str::FromStr;
 
     #[test]
@@ -165,8 +183,8 @@ mod tests {
         let request = RequestPair {
             request_id: 1111,
             message: GetPooledTransactions(vec![
-                hex!("00000000000000000000000000000000000000000000000000000000deadc0de").into(),
-                hex!("00000000000000000000000000000000000000000000000000000000feedbeef").into(),
+                b256!("00000000000000000000000000000000000000000000000000000000deadc0de"),
+                b256!("00000000000000000000000000000000000000000000000000000000feedbeef"),
             ]),
         };
         request.encode(&mut data);
@@ -185,8 +203,8 @@ mod tests {
             RequestPair {
                 request_id: 1111,
                 message: GetPooledTransactions(vec![
-                    hex!("00000000000000000000000000000000000000000000000000000000deadc0de").into(),
-                    hex!("00000000000000000000000000000000000000000000000000000000feedbeef").into(),
+                    b256!("00000000000000000000000000000000000000000000000000000000deadc0de"),
+                    b256!("00000000000000000000000000000000000000000000000000000000feedbeef"),
                 ])
             }
         );
@@ -206,7 +224,7 @@ mod tests {
                     nonce: 0x8u64,
                     gas_price: 0x4a817c808,
                     gas_limit: 0x2e248,
-                    to: TxKind::Call(hex!("3535353535353535353535353535353535353535").into()),
+                    to: TxKind::Call(Address::repeat_byte(0x35)),
                     value: U256::from(0x200u64),
                     input: Default::default(),
                 }),
@@ -228,7 +246,7 @@ mod tests {
                     nonce: 0x09u64,
                     gas_price: 0x4a817c809,
                     gas_limit: 0x33450,
-                    to: TxKind::Call(hex!("3535353535353535353535353535353535353535").into()),
+                    to: TxKind::Call(Address::repeat_byte(0x35)),
                     value: U256::from(0x2d9u64),
                     input: Default::default(),
                 }),
@@ -274,7 +292,7 @@ mod tests {
                     nonce: 0x8u64,
                     gas_price: 0x4a817c808,
                     gas_limit: 0x2e248,
-                    to: TxKind::Call(hex!("3535353535353535353535353535353535353535").into()),
+                    to: TxKind::Call(Address::repeat_byte(0x35)),
                     value: U256::from(0x200u64),
                     input: Default::default(),
                 }),
@@ -296,7 +314,7 @@ mod tests {
                     nonce: 0x09u64,
                     gas_price: 0x4a817c809,
                     gas_limit: 0x33450,
-                    to: TxKind::Call(hex!("3535353535353535353535353535353535353535").into()),
+                    to: TxKind::Call(Address::repeat_byte(0x35)),
                     value: U256::from(0x2d9u64),
                     input: Default::default(),
                 }),
@@ -340,7 +358,7 @@ mod tests {
                     nonce: 15u64,
                     gas_price: 2200000000,
                     gas_limit: 34811,
-                    to: TxKind::Call(hex!("cf7f9e66af820a19257a2108375b180b0ec49167").into()),
+                    to: TxKind::Call(address!("cf7f9e66af820a19257a2108375b180b0ec49167")),
                     value: U256::from(1234u64),
                     input: Default::default(),
                 }),
@@ -363,7 +381,7 @@ mod tests {
                     max_priority_fee_per_gas: 1500000000,
                     max_fee_per_gas: 1500000013,
                     gas_limit: MIN_TRANSACTION_GAS,
-                    to: TxKind::Call(hex!("61815774383099e24810ab832a5b2a5425c154d5").into()),
+                    to: TxKind::Call(address!("61815774383099e24810ab832a5b2a5425c154d5")),
                     value: U256::from(3000000000000000000u64),
                     input: Default::default(),
                     access_list: Default::default(),
@@ -386,7 +404,7 @@ mod tests {
                     nonce: 3u64,
                     gas_price: 2000000000,
                     gas_limit: 10000000,
-                    to: TxKind::Call(hex!("d3e8763675e4c425df46cc3b5c0f6cbdac396046").into()),
+                    to: TxKind::Call(address!("d3e8763675e4c425df46cc3b5c0f6cbdac396046")),
                     value: U256::from(1000000000000000u64),
                     input: Default::default(),
                 }),
@@ -408,7 +426,7 @@ mod tests {
                     nonce: 1u64,
                     gas_price: 1000000000,
                     gas_limit: 100000,
-                    to: TxKind::Call(hex!("d3e8763675e4c425df46cc3b5c0f6cbdac396046").into()),
+                    to: TxKind::Call(address!("d3e8763675e4c425df46cc3b5c0f6cbdac396046")),
                     value: U256::from(693361000000000u64),
                     input: Default::default(),
                 }),
@@ -430,7 +448,7 @@ mod tests {
                     nonce: 2u64,
                     gas_price: 1000000000,
                     gas_limit: 100000,
-                    to: TxKind::Call(hex!("d3e8763675e4c425df46cc3b5c0f6cbdac396046").into()),
+                    to: TxKind::Call(address!("d3e8763675e4c425df46cc3b5c0f6cbdac396046")),
                     value: U256::from(1000000000000000u64),
                     input: Default::default(),
                 }),
@@ -479,7 +497,7 @@ mod tests {
                     nonce: 15u64,
                     gas_price: 2200000000,
                     gas_limit: 34811,
-                    to: TxKind::Call(hex!("cf7f9e66af820a19257a2108375b180b0ec49167").into()),
+                    to: TxKind::Call(address!("cf7f9e66af820a19257a2108375b180b0ec49167")),
                     value: U256::from(1234u64),
                     input: Default::default(),
                 }),
@@ -502,7 +520,7 @@ mod tests {
                     max_priority_fee_per_gas: 1500000000,
                     max_fee_per_gas: 1500000013,
                     gas_limit: MIN_TRANSACTION_GAS,
-                    to: TxKind::Call(hex!("61815774383099e24810ab832a5b2a5425c154d5").into()),
+                    to: TxKind::Call(address!("61815774383099e24810ab832a5b2a5425c154d5")),
                     value: U256::from(3000000000000000000u64),
                     input: Default::default(),
                     access_list: Default::default(),
@@ -525,7 +543,7 @@ mod tests {
                     nonce: 3u64,
                     gas_price: 2000000000,
                     gas_limit: 10000000,
-                    to: TxKind::Call(hex!("d3e8763675e4c425df46cc3b5c0f6cbdac396046").into()),
+                    to: TxKind::Call(address!("d3e8763675e4c425df46cc3b5c0f6cbdac396046")),
                     value: U256::from(1000000000000000u64),
                     input: Default::default(),
                 }),
@@ -547,7 +565,7 @@ mod tests {
                     nonce: 1u64,
                     gas_price: 1000000000,
                     gas_limit: 100000,
-                    to: TxKind::Call(hex!("d3e8763675e4c425df46cc3b5c0f6cbdac396046").into()),
+                    to: TxKind::Call(address!("d3e8763675e4c425df46cc3b5c0f6cbdac396046")),
                     value: U256::from(693361000000000u64),
                     input: Default::default(),
                 }),
@@ -569,7 +587,7 @@ mod tests {
                     nonce: 2u64,
                     gas_price: 1000000000,
                     gas_limit: 100000,
-                    to: TxKind::Call(hex!("d3e8763675e4c425df46cc3b5c0f6cbdac396046").into()),
+                    to: TxKind::Call(address!("d3e8763675e4c425df46cc3b5c0f6cbdac396046")),
                     value: U256::from(1000000000000000u64),
                     input: Default::default(),
                 }),
@@ -602,5 +620,66 @@ mod tests {
         let expected_str = hex::encode(expected);
         assert_eq!(encoded_str.len(), expected_str.len());
         assert_eq!(encoded_str, expected_str);
+    }
+
+    #[test]
+    fn eth72_pooled_transactions_reject_blobs() {
+        let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
+            PooledTransactionVariant::Eip4844(
+                TxEip4844WithSidecar {
+                    tx: TxEip4844 { blob_versioned_hashes: vec![B256::ZERO], ..Default::default() },
+                    sidecar,
+                }
+                .into_signed(Signature::test_signature()),
+            )
+        };
+        let full = blob_tx(
+            BlobTransactionSidecarEip7594::new(
+                vec![Blob::repeat_byte(1)],
+                vec![Bytes48::repeat_byte(2)],
+                vec![Bytes48::repeat_byte(3); 128],
+            )
+            .into(),
+        );
+        let mut without_blobs = full.clone();
+        without_blobs.clear_eip7594_blobs();
+        // Legacy sidecars have no cell proofs, so eth/72 can't carry them, even without blobs.
+        let legacy = blob_tx(
+            BlobTransactionSidecar::new(Vec::new(), vec![Bytes48::repeat_byte(2)], Vec::new())
+                .into(),
+        );
+        let eip1559 = PooledTransactionVariant::Eip1559(
+            TxEip1559::default().into_signed(Signature::test_signature()),
+        );
+        let legacy_tx = PooledTransactionVariant::Legacy(
+            TxLegacy::default().into_signed(Signature::test_signature()),
+        );
+
+        for (tx, fits_eth72) in [
+            (without_blobs, true),
+            (eip1559, true),
+            (legacy_tx, true),
+            (full, false),
+            (legacy, false),
+        ] {
+            let response = PooledTransactions(vec![tx]);
+            let encoded = alloy_rlp::encode(&response);
+            let eth72 = PooledTransactions::decode_eth72_with_memory_budget(
+                &mut encoded.as_slice(),
+                usize::MAX,
+            );
+            if fits_eth72 {
+                assert_eq!(eth72, Ok(response.clone()));
+            } else {
+                assert_eq!(
+                    eth72,
+                    Err(alloy_rlp::Error::Custom("expected a blobless eth/72 pooled transaction"))
+                );
+            }
+            assert_eq!(
+                PooledTransactions::decode_with_memory_budget(&mut encoded.as_slice(), usize::MAX),
+                Ok(response)
+            );
+        }
     }
 }

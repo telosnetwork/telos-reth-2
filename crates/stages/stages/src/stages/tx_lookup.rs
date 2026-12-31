@@ -11,9 +11,9 @@ use reth_db_api::{
 use reth_etl::Collector;
 use reth_primitives_traits::{NodePrimitives, SignedTransaction};
 use reth_provider::{
-    BlockReader, DBProvider, EitherWriter, PruneCheckpointReader, PruneCheckpointWriter,
-    RocksDBProviderFactory, StaticFileProviderFactory, StatsReader, StorageSettingsCache,
-    TransactionsProvider, TransactionsProviderExt,
+    DBProvider, EitherWriter, PruneCheckpointReader, PruneCheckpointWriter, RocksDBProviderFactory,
+    StaticFileProviderFactory, StatsReader, StorageSettingsCache, TransactionsProvider,
+    TransactionsProviderExt,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PrunePurpose, PruneSegment};
 use reth_stages_api::{
@@ -61,7 +61,6 @@ impl<Provider> Stage<Provider> for TransactionLookupStage
 where
     Provider: DBProvider<Tx: DbTxMut>
         + PruneCheckpointWriter
-        + BlockReader
         + PruneCheckpointReader
         + StatsReader
         + StaticFileProviderFactory<Primitives: NodePrimitives<SignedTx: Value + SignedTransaction>>
@@ -175,7 +174,7 @@ where
                             info!(
                                 target: "sync::stages::transaction_lookup",
                                 ?append_only,
-                                progress = %format!("{:.2}%", (index as f64 / total_hashes as f64) * 100.0),
+                                progress = %format_args!("{:.2}%", (index as f64 / total_hashes as f64) * 100.0),
                                 "Inserting hashes"
                             );
                         }
@@ -203,11 +202,10 @@ where
             provider.rocksdb_provider().flush(&[Tables::TransactionHashNumbers.name()])?;
         }
 
-        Ok(ExecOutput {
-            checkpoint: StageCheckpoint::new(input.target())
+        Ok(ExecOutput::done(
+            StageCheckpoint::new(input.target())
                 .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
-            done: true,
-        })
+        ))
     }
 
     /// Unwind the stage.
@@ -348,6 +346,42 @@ mod tests {
 
         // Validate the stage execution
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
+    }
+
+    #[reth_concurrency::test]
+    fn execute_chunk_holding_last_transaction() {
+        let mut rng = generators::rng();
+        let runner = TransactionLookupTestRunner { chunk_size: 1, ..Default::default() };
+        let input = ExecInput { target: Some(5), checkpoint: None };
+
+        // Block 1 fills a non-final chunk, then block 3's chunk ends with the last transaction.
+        let blocks = (0..=input.target())
+            .map(|number| {
+                let tx_count = Some(if number == 1 || number == 3 { 2 } else { 0 });
+                random_block(&mut rng, number, BlockParams { tx_count, ..Default::default() })
+            })
+            .collect::<Vec<_>>();
+        runner
+            .db
+            .insert_blocks(blocks.iter(), StorageKind::Static)
+            .expect("failed to insert blocks");
+
+        let provider_rw = runner.db.factory.provider_rw().unwrap();
+        let result = runner.stage().execute(&*provider_rw, input);
+        provider_rw.commit().unwrap();
+        assert_matches!(
+            result,
+            Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == input.target()
+        );
+
+        let provider = runner.db.factory.provider().unwrap();
+        let transactions = blocks.iter().flat_map(|block| &block.body().transactions);
+        for (tx_id, transaction) in transactions.enumerate() {
+            assert_eq!(
+                provider.transaction_id(*transaction.tx_hash()).unwrap(),
+                Some(tx_id as u64)
+            );
+        }
     }
 
     #[tokio::test]

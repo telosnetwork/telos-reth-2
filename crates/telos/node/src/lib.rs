@@ -12,7 +12,6 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use reth_revm as _;
 use revm as _;
 
 pub mod args;
@@ -21,6 +20,7 @@ pub mod chainspec;
 pub mod checkpoint;
 pub mod engine;
 pub mod evm;
+mod evm2_adapter;
 pub mod execution;
 pub mod frame;
 pub mod handler;
@@ -46,13 +46,8 @@ pub const DEFAULT_MEMORY_BLOCK_BUFFER_TARGET: u64 = 16;
 /// Default maximum execute block batch size
 pub const DEFAULT_MAX_EXECUTE_BLOCK_BATCH_SIZE: usize = 50;
 
-/// Whether the selected revm backend implements the Telos per-transaction execution context.
-///
-/// The revm 41 execution port and chain-aware sender recovery are implemented. This gate is opened
-/// only in an exact candidate selected for isolated live qualification or in a release whose
-/// qualification record has been approved. A true value permits canonical startup; it is not, by
-/// itself, evidence that a build is production-approved.
-pub const TELOS_REVM_EXECUTION_READY: bool = true;
+/// Whether canonical Telos startup is open for an exact qualification build or approved release.
+pub const TELOS_REVM_EXECUTION_READY: bool = false;
 
 /// Whether historical replay and tracing paths are proven to apply Telos execution semantics.
 ///

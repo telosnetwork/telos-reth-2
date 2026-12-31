@@ -14,16 +14,17 @@ use alloy_primitives::{B256, U256};
 use futures_core::ready;
 use futures_util::FutureExt;
 use reth_chain_state::CanonStateNotification;
+use reth_evm::cached::CachedReads;
 use reth_execution_cache::SavedCache;
 use reth_payload_builder::{
-    BuildNewPayload, KeepPayloadJobAlive, PayloadId, PayloadJob, PayloadJobGenerator,
+    BuildNewPayload, KeepPayloadJobAlive, PayloadBuilderLease, PayloadId, PayloadJob,
+    PayloadJobGenerator,
 };
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuiltPayload, PayloadAttributes, PayloadKind};
-use reth_primitives_traits::{HeaderTy, NodePrimitives, SealedHeader};
-use reth_revm::{cached::CachedReads, cancelled::CancelOnDrop};
+use reth_primitives_traits::{AlloyBlockHeader, HeaderTy, NodePrimitives, SealedHeader};
 use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
-use reth_tasks::Runtime;
+use reth_tasks::{CancelOnDrop, Runtime};
 use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
 use std::{
     fmt,
@@ -38,7 +39,7 @@ use tokio::{
     sync::{oneshot, Semaphore},
     time::{Interval, Sleep},
 };
-use tracing::{debug, trace, warn};
+use tracing::{debug, debug_span, trace, warn, Span};
 
 mod better_payload_emitter;
 mod metrics;
@@ -164,25 +165,24 @@ where
         input: BuildNewPayload<Builder::Attributes>,
         id: PayloadId,
     ) -> Result<Self::Job, PayloadBuilderError> {
-        let parent_header = if input.parent_hash.is_zero() {
+        let BuildNewPayload { attributes, parent_hash, mut resources } = input;
+        let parent_header = if parent_hash.is_zero() {
             // Use latest header for genesis block case
             self.client
-                .latest_header()
-                .map_err(PayloadBuilderError::from)?
+                .latest_header()?
                 .ok_or_else(|| PayloadBuilderError::MissingParentHeader(B256::ZERO))?
         } else {
             // Fetch specific header by hash
             self.client
-                .sealed_header_by_hash(input.parent_hash)
-                .map_err(PayloadBuilderError::from)?
-                .ok_or_else(|| PayloadBuilderError::MissingParentHeader(input.parent_hash))?
+                .sealed_header_by_hash(parent_hash)?
+                .ok_or_else(|| PayloadBuilderError::MissingParentHeader(parent_hash))?
         };
 
         let parent_hash = parent_header.hash();
         let cached_reads = self.maybe_pre_cached(parent_hash);
         let parent_block_info = self.maybe_parent_block_info(parent_hash);
 
-        let config = PayloadConfig::new(Arc::new(parent_header), input.attributes, id)
+        let config = PayloadConfig::new(Arc::new(parent_header), attributes, id)
             .with_parent_block_info(parent_block_info);
 
         let until = self.job_deadline(config.attributes.timestamp());
@@ -192,13 +192,17 @@ where
             config,
             executor: self.executor.clone(),
             deadline,
-            // ticks immediately
-            interval: tokio::time::interval(self.config.interval),
+            // The first build is spawned below, so the first tick is due one interval later.
+            interval: tokio::time::interval_at(
+                tokio::time::Instant::now() + self.config.interval,
+                self.config.interval,
+            ),
             best_payload: PayloadState::Missing,
             pending_block: None,
             cached_reads,
-            execution_cache: input.cache,
-            state_root_handle: input.state_root_handle,
+            execution_cache: resources.take_execution_cache(),
+            state_root_handle: resources.take_state_root_handle(),
+            leases: resources.take_leases(),
             payload_task_guard: self.payload_task_guard.clone(),
             metrics: Default::default(),
             builder: self.builder.clone(),
@@ -389,6 +393,11 @@ where
     execution_cache: Option<SavedCache>,
     /// Optional state-root task handle, shared with the engine.
     state_root_handle: Option<PayloadStateRootHandle>,
+    /// Lifecycle leases shared with the payload-builder service.
+    ///
+    /// Every detached build task clones these so that the loaned resources remain available until
+    /// `try_build` completes, even if the payload job is resolved first.
+    leases: Vec<PayloadBuilderLease>,
     /// metrics for this type
     metrics: PayloadBuilderMetrics,
     /// The type responsible for building payloads.
@@ -408,20 +417,27 @@ where
         trace!(target: "payload_builder", id = %self.config.payload_id(), "spawn new payload build task");
         let (tx, rx) = oneshot::channel();
         let cancel = CancelOnDrop::default();
-        let _cancel = cancel.clone();
+        let pending_cancel = cancel.clone();
         let guard = self.payload_task_guard.clone();
         let payload_config = self.config.clone();
         let best_payload = self.best_payload.payload().cloned();
         self.metrics.inc_initiated_payload_builds();
         let cached_reads = self.cached_reads.take().unwrap_or_default();
         let execution_cache = self.execution_cache.clone();
-        let state_root_handle = self.state_root_handle.take();
+        let mut state_root_handle = self.state_root_handle.take();
+        let on_payload_built =
+            state_root_handle.as_mut().and_then(PayloadStateRootHandle::take_on_payload_built);
+        let leases = self.leases.clone();
         let builder = self.builder.clone();
         let executor = self.executor.clone();
+        let span = Span::current();
         self.executor.spawn_task(async move {
             // acquire the permit for executing the task
             let permit = guard.acquire_owned().await;
             executor.spawn_blocking_named_or_tokio(PAYLOAD_BUILDER_THREAD_NAME, move || {
+                // Restore the parent even when the worker span is filtered out.
+                let _parent = span.enter();
+                let _span = debug_span!(target: "payload_builder", "build_payload").entered();
                 let _permit = permit;
                 let args = BuildArguments {
                     cached_reads,
@@ -432,11 +448,18 @@ where
                     best_payload,
                 };
                 let result = builder.try_build(args);
+                if let Some(on_payload_built) = on_payload_built &&
+                    let Ok(outcome) = &result &&
+                    let Some(payload) = outcome.payload()
+                {
+                    on_payload_built(payload.block().hash(), payload.block().state_root());
+                }
+                drop(leases);
                 let _ = tx.send(result);
             });
         });
 
-        self.pending_block = Some(PendingPayload { _cancel, payload: rx });
+        self.pending_block = Some(PendingPayload { cancel: pending_cancel, payload: rx });
     }
 }
 
@@ -557,6 +580,10 @@ where
         let mut empty_payload = None;
 
         if best_payload.is_none() {
+            if let Some(pending) = maybe_better.as_ref() {
+                pending.cancel.request_finalization();
+            }
+
             debug!(target: "payload_builder", id=%self.config.payload_id(), "no best payload yet to resolve, building empty payload");
 
             let args = BuildArguments {
@@ -581,9 +608,14 @@ where
                     let (tx, rx) = oneshot::channel();
                     let config = self.config.clone();
                     let builder = self.builder.clone();
+                    let span = Span::current();
                     self.executor.spawn_blocking_named_or_tokio(
                         PAYLOAD_BUILDER_THREAD_NAME,
                         move || {
+                            let _parent = span.enter();
+                            let _span =
+                                debug_span!(target: "payload_builder", "build_empty_payload")
+                                    .entered();
                             let res = builder.build_empty_payload(config);
                             let _ = tx.send(res);
                         },
@@ -595,9 +627,14 @@ where
                     debug!(target: "payload_builder", id=%self.config.payload_id(), "racing fallback payload");
                     // race the in progress job with this job
                     let (tx, rx) = oneshot::channel();
+                    let span = Span::current();
                     self.executor.spawn_blocking_named_or_tokio(
                         PAYLOAD_BUILDER_THREAD_NAME,
                         move || {
+                            let _parent = span.enter();
+                            let _span =
+                                debug_span!(target: "payload_builder", "build_fallback_payload")
+                                    .entered();
                             let _ = tx.send(job());
                         },
                     );
@@ -724,8 +761,8 @@ where
 /// A future that resolves to the result of the block building job.
 #[derive(Debug)]
 pub struct PendingPayload<P> {
-    /// The marker to cancel the job on drop
-    _cancel: CancelOnDrop,
+    /// Cancels the job on drop and carries cooperative control signals.
+    cancel: CancelOnDrop,
     /// The channel to send the result to.
     payload: oneshot::Receiver<Result<BuildOutcome<P>, PayloadBuilderError>>,
 }
@@ -736,7 +773,7 @@ impl<P> PendingPayload<P> {
         cancel: CancelOnDrop,
         payload: oneshot::Receiver<Result<BuildOutcome<P>, PayloadBuilderError>>,
     ) -> Self {
-        Self { _cancel: cancel, payload }
+        Self { cancel, payload }
     }
 }
 
@@ -918,10 +955,8 @@ pub struct BuildArguments<Attributes, Payload: BuiltPayload> {
     pub execution_cache: Option<SavedCache>,
     /// Optional state-root task handle, shared with the engine.
     ///
-    /// The preserved trie is shared with the engine, so a concurrent `newPayload` will
-    /// block until this task completes. The trie is anchored at the built block's state
-    /// root, so if the next `newPayload` is not on top of that block, the trie cache is
-    /// invalidated and cleared.
+    /// A successful build returns its retained trie through the handle's completion callback,
+    /// associated with the built block's hash and state root.
     pub state_root_handle: Option<PayloadStateRootHandle>,
     /// How to configure the payload.
     pub config: PayloadConfig<Attributes, HeaderTy<Payload::Primitives>>,
@@ -1024,11 +1059,7 @@ impl<Payload> fmt::Debug for MissingPayloadBehaviour<Payload> {
 /// This compares the total fees of the blocks, higher is better.
 #[inline(always)]
 pub fn is_better_payload<T: BuiltPayload>(best_payload: Option<&T>, new_fees: U256) -> bool {
-    if let Some(best_payload) = best_payload {
-        new_fees > best_payload.fees()
-    } else {
-        true
-    }
+    best_payload.is_none_or(|best_payload| new_fees > best_payload.fees())
 }
 
 /// Returns the duration until the given unix timestamp in seconds.
@@ -1038,4 +1069,66 @@ fn duration_until(unix_timestamp_secs: u64) -> Duration {
     let unix_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let timestamp = Duration::from_secs(unix_timestamp_secs);
     timestamp.saturating_sub(unix_now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
+    use reth_ethereum_engine_primitives::EthBuiltPayload;
+    use reth_provider::test_utils::MockEthProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Counts build attempts and never produces a payload.
+    #[derive(Clone, Debug, Default)]
+    struct CountingBuilder(Arc<AtomicUsize>);
+
+    impl PayloadBuilder for CountingBuilder {
+        type Attributes = EthPayloadAttributes;
+        type BuiltPayload = EthBuiltPayload;
+
+        fn try_build(
+            &self,
+            args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
+        ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(BuildOutcome::Aborted { fees: U256::ZERO, cached_reads: args.cached_reads })
+        }
+
+        fn build_empty_payload(
+            &self,
+            _config: PayloadConfig<EthPayloadAttributes, Header>,
+        ) -> Result<EthBuiltPayload, PayloadBuilderError> {
+            Err(PayloadBuilderError::MissingPayload)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn second_build_waits_one_interval() {
+        let client = MockEthProvider::default();
+        let parent = Header::default();
+        let parent_hash = parent.hash_slow();
+        client.add_header(parent_hash, parent);
+        let builder = CountingBuilder::default();
+        let config = BasicPayloadJobGeneratorConfig::default().interval(Duration::from_secs(3600));
+        let generator = BasicPayloadJobGenerator::with_builder(
+            client,
+            Runtime::test(),
+            config,
+            builder.clone(),
+        );
+
+        let input = BuildNewPayload {
+            attributes: EthPayloadAttributes::default(),
+            parent_hash,
+            resources: Default::default(),
+        };
+        let mut job = generator.new_payload_job(input, PayloadId::new([0; 8])).unwrap();
+
+        // The first build ends well within the timeout; the next one must wait for the interval.
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut job).await.is_err());
+        assert_eq!(builder.0.load(Ordering::SeqCst), 1);
+        assert!(job.pending_block.is_none());
+    }
 }
