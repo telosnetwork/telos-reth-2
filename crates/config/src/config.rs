@@ -276,7 +276,7 @@ pub struct ExecutionConfig {
     #[cfg_attr(
         feature = "serde",
         serde(
-            serialize_with = "humantime_serde::serialize",
+            serialize_with = "awhile::serde::serialize",
             deserialize_with = "deserialize_duration"
         )
     )]
@@ -626,7 +626,7 @@ where
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum AnyDuration {
-        #[serde(deserialize_with = "humantime_serde::deserialize")]
+        #[serde(deserialize_with = "awhile::serde::deserialize")]
         Human(Option<Duration>),
         Duration(Option<Duration>),
     }
@@ -791,6 +791,14 @@ mod tests {
             // Compare the loaded config with the original config
             assert_eq!(config, loaded_config);
         })
+    }
+
+    #[test]
+    fn test_execution_duration_keeps_human_readable_format() {
+        let config: super::ExecutionConfig =
+            toml::from_str("max_duration = '1hour 2min 3s'").unwrap();
+        assert_eq!(config.max_duration, Some(Duration::from_secs(3723)));
+        assert!(toml::to_string(&config).unwrap().contains("max_duration = \"1h 2m 3s\""));
     }
 
     // ensures config deserialization is backwards compatible

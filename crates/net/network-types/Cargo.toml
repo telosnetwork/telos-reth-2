@@ -20,7 +20,7 @@ alloy-eip2124.workspace = true
 
 # misc
 serde = { workspace = true, optional = true }
-humantime-serde = { workspace = true, optional = true }
+awhile = { workspace = true, features = ["serde"], optional = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 
 # misc
@@ -29,7 +29,7 @@ tracing.workspace = true
 [features]
 serde = [
     "dep:serde",
-    "dep:humantime-serde",
+    "dep:awhile",
     "dep:serde_json",
     "alloy-eip2124/serde",
 ]

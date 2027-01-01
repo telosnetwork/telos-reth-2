@@ -1,7 +1,7 @@
 //! clap [Args](clap::Args) for revmc JIT configuration.
 
+use awhile::parse_duration;
 use clap::Args;
-use humantime::parse_duration;
 use std::time::Duration;
 
 /// Parameters for JIT compilation of EVM bytecode via revmc.
@@ -44,7 +44,7 @@ pub struct JitArgs {
     /// Duration after which a compiled program with no lookup hits is evicted.
     #[arg(
         long = "jit.idle-evict-duration",
-        default_value = humantime::format_duration(Self::DEFAULT_IDLE_EVICT_DURATION).to_string(),
+        default_value = awhile::format_duration(Self::DEFAULT_IDLE_EVICT_DURATION).to_string(),
         help_heading = "JIT",
         value_parser = parse_duration,
     )]

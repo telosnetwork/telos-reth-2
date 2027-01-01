@@ -15,7 +15,6 @@ use reth_primitives_traits::{Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockReaderIdExt, NodePrimitivesProvider};
 use reth_transaction_pool::TransactionPool;
 
-use chrono::Local;
 use serde_json::Value;
 use std::{
     str::FromStr,
@@ -43,6 +42,11 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to wait for reading messages from the server
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn format_client_time(time: &jiff::ZonedDateTime) -> String {
+    // The previous formatter printed the numeric offset for both %:z and %Z.
+    time.strftime("%Y-%m-%d %H:%M:%S%.f %:z %:z").to_string()
+}
 
 /// Main service for interacting with an `EthStats` server
 ///
@@ -232,7 +236,7 @@ where
         let ping_time = Instant::now();
         *self.last_ping.lock().await = Some(ping_time);
 
-        let client_time = Local::now().format("%Y-%m-%d %H:%M:%S%.f %:z %Z").to_string();
+        let client_time = format_client_time(&jiff::ZonedDateTime::now());
         let ping_msg = PingMsg { id: self.credentials.node_id.clone(), client_time };
 
         let message = ping_msg.generate_ping_message();
@@ -764,6 +768,12 @@ mod tests {
 
     const TEST_HOST: &str = "127.0.0.1";
     const TEST_PORT: u16 = 0; // Let OS choose port
+
+    #[test]
+    fn formats_client_time_with_legacy_offset_fields() {
+        let time = "2026-12-31T09:00:00.125-05:00[America/Detroit]".parse().unwrap();
+        assert_eq!(format_client_time(&time), "2026-12-31 09:00:00.125 -05:00 -05:00");
+    }
 
     async fn setup_mock_server() -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind((TEST_HOST, TEST_PORT)).await.unwrap();

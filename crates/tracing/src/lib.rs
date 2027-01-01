@@ -73,6 +73,8 @@ pub mod __private {
 }
 
 #[cfg(feature = "std")]
+mod file_writer;
+#[cfg(feature = "std")]
 mod formatter;
 #[cfg(feature = "std")]
 mod layers;

@@ -19,7 +19,7 @@ reth-static-file-types.workspace = true
 
 # serde
 serde = { workspace = true, optional = true }
-humantime-serde = { workspace = true, optional = true }
+awhile = { workspace = true, features = ["serde"], optional = true }
 
 # toml
 toml = { workspace = true, optional = true }
@@ -32,7 +32,7 @@ url.workspace = true
 serde = [
     "dep:serde",
     "dep:toml",
-    "dep:humantime-serde",
+    "dep:awhile",
     "reth-network-types/serde",
     "reth-prune-types/serde",
     "reth-stages-types/serde",

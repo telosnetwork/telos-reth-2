@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
+use awhile::parse_duration;
 use clap::Args;
-use humantime::parse_duration;
 
 const DEFAULT_MNEMONIC: &str = "test test test test test test test test test test test junk";
 
@@ -31,7 +31,7 @@ pub struct DevArgs {
 
     /// Interval between blocks.
     ///
-    /// Parses strings using [`humantime::parse_duration`]
+    /// Parses strings using [`awhile::parse_duration`]
     /// --dev.block-time 12s
     #[arg(
         long = "dev.block-time",
@@ -48,7 +48,7 @@ pub struct DevArgs {
     /// local miner, giving the payload job time for multiple rebuild attempts with
     /// new transactions from the pool.
     ///
-    /// Parses strings using [`humantime::parse_duration`]
+    /// Parses strings using [`awhile::parse_duration`]
     /// --dev.payload-wait-time 450ms
     #[arg(
         long = "dev.payload-wait-time",
